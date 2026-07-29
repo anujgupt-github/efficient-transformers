@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <img src="./docs/image/QualcommAIRack.png" alt="Qualcomm AI200 rack" width="640" />
+  <img src="./docs/image/QualcommAIRack.png" alt="Qualcomm Cloud AI rack" width="640" />
 </p>
 
 
@@ -24,6 +24,9 @@
   <a href="examples">
     <img src="https://img.shields.io/badge/Examples-Browse-purple" alt="Examples" />
   </a>
+  <a href="https://www.qualcomm.com/data-center">
+    <img src="https://img.shields.io/badge/Qualcomm-Data%20Center-red" alt="Qualcomm Data Center" />
+  </a>
   <a href="LICENSE">
     <img src="https://img.shields.io/badge/License-BSD--3--Clause-lightgrey" alt="License: BSD-3-Clause" />
   </a>
@@ -35,7 +38,7 @@ export, ahead-of-time compile, and on-device runtime path needed for production 
 ## Why Efficient Transformers?
 
 - **Bring your HF models**: transform supported LLM, VLM, embedding, audio, and diffusion models into Efficient Transformers wrappers.
-- **Deploy on Qualcomm Cloud AI**: export ONNX graphs, compile accelerator artifacts, and run generated models on AI 100/AI200.
+- **Deploy on Qualcomm Cloud AI**: export ONNX graphs, compile accelerator artifacts, and run generated models on Qualcomm Cloud AI Accelerators.
 - **Stay close to upstream**: preserve PyTorch behavior while adding cache, graph, precision, and runtime optimizations.
 - **Validate the path**: compare HF PyTorch, Efficient Transformers PyTorch, ONNXRuntime, and device outputs before deployment.
 
