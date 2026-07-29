@@ -8,10 +8,43 @@
 
 
 ---
-# Efficient Transformers Library 
+# QEfficient: Hugging Face Model Inference on Qualcomm Cloud AI
 ---
 
-*Latest news* :fire: <br>
+QEfficient adapts Hugging Face Transformers models for efficient inference on Qualcomm Cloud AI 100 and
+AI200 accelerators. It keeps model authoring close to upstream Transformers while handling the PyTorch to ONNX
+export, ahead-of-time compile, and on-device runtime path needed for production deployments.
+
+## Why QEfficient?
+
+- **Bring your HF models**: transform supported LLM, VLM, embedding, audio, and diffusion models into QEfficient wrappers.
+- **Deploy on Qualcomm Cloud AI**: export ONNX graphs, compile accelerator artifacts, and run generated models on AI 100/AI200.
+- **Stay close to upstream**: preserve PyTorch behavior while adding cache, graph, precision, and runtime optimizations.
+- **Validate the path**: compare HF PyTorch, QEfficient PyTorch, ONNXRuntime, and device outputs before deployment.
+
+## Deployment Flow
+
+```text
+Hugging Face model
+      |
+      v
+QEfficient transform + cache/runtime adaptation
+      |
+      v
+ONNX export -> AOT compile -> Qualcomm Cloud AI inference
+```
+
+## Start Here
+
+| Goal | Link |
+| --- | --- |
+| Install QEfficient | [Quick Installation](#quick-installation) |
+| Run your first model | [Quick Start Guide](https://quic.github.io/efficient-transformers/source/quick_start.html) |
+| Check model coverage | [Validated Models](https://quic.github.io/efficient-transformers/source/validate.html) |
+| Browse examples | [Examples](examples) |
+| Add or request support | [Contributing](#contributing) |
+
+## Latest News :fire:
 
 - [07/2026] Added `dynamo` flag to `QEFFAutoModelForCausalLM.export()` to support `torch.onnx.export` dynamo-based ONNX export for CausalLM models
 - [06/2026] Added support for Gemma4 models, [google/gemma-4-E2B-it](https://huggingface.co/google/gemma-4-E2B), [google/gemma-4-26B-A4B-it](https://huggingface.co/google/gemma-4-26B-A4B-it)
@@ -24,7 +57,7 @@
 - [04/2026] Added first-block-cache support for WAN non-unified mode and FLUX (`QEffWanPipeline`, `QEffFluxPipeline`)
 
 <details>
-<summary>More</summary>
+<summary>More updates</summary>
 
 - [12/2025] Enabled [disaggregated serving](examples/disagg_serving) for GPT-OSS model
 - [12/2025] Added support for wav2vec2 Audio Model [facebook/wav2vec2-base-960h](https://huggingface.co/facebook/wav2vec2-base-960h)
@@ -45,7 +78,7 @@
 - [04/2025] [QNN Compilation support](https://github.com/quic/efficient-transformers/pull/374) for AutoModel classes. QNN compilation capabilities for multi-models, embedding models and causal models.
 - [04/2025] Added support for separate prefill and decode compilation for encoder (vision) and language models. This feature will be utilized for [disaggregated serving](https://github.com/quic/efficient-transformers/pull/365).
 - [04/2025] SwiftKV Support for both [continuous and non-continuous batching execution](https://github.com/quic/efficient-transformers/pull/367) in SwiftKV.
-- [04/2025] Support for [GGUF model execution](https://github.com/quic/efficient-transformers/pull/368) (without quantized weights) 
+- [04/2025] Support for [GGUF model execution](https://github.com/quic/efficient-transformers/pull/368) (without quantized weights)
 - [04/2025] Enabled FP8 model support on [replicate_kv_heads script](https://github.com/quic/efficient-transformers/tree/main/scripts/replicate_kv_head)
 - [04/2025] Added support for [gradient checkpointing](https://github.com/quic/efficient-transformers/pull/338) in the finetuning script
 - [03/2025] Added support for swiftkv model [Snowflake/Llama-3.1-SwiftKV-8B-Instruct](https://huggingface.co/Snowflake/Llama-3.1-SwiftKV-8B-Instruct)
@@ -81,23 +114,15 @@
 - [04/2024] Initial release of [efficient transformers](https://github.com/quic/efficient-transformers) for seamless inference on pre-trained LLMs.
 </details>
 
-# Overview
-
-## Train anywhere, Infer on Qualcomm Cloud AI with a Developer-centric Toolchain
-
-This library provides reimplemented blocks of LLMs which are used to make the models functional and highly performant on Qualcomm Cloud AIxxx (AI100, AI200 and so on).
-There are several models which can be directly transformed from a pre-trained original form to a deployment ready optimized form.
-For other models, there is comprehensive documentation to inspire upon the changes needed and How-To(s).
-
-## Typically for LLMs, the library provides:
-1. Reimplemented blocks from Transformers <link> which enable efficient on-device retention of intermediate states.
+## What QEfficient Provides
+1. Reimplemented blocks from [Hugging Face Transformers](https://github.com/huggingface/transformers) that enable efficient on-device retention of intermediate states.
 2. Graph transformations to enable execution of key operations in lower precision
 3. Graph transformations to replace some operations to other mathematically equivalent operations
 4. Handling for under-flows and overflows in lower precision
 5. Patcher modules to map weights of original model's operations to updated model's operations
-6. Exporter module to export the model source into a `ONNX` Graph.
-7. Sample example applications and demo notebooks
-8. Unit test templates. 
+6. Exporter modules to export model sources into `ONNX` graphs.
+7. Sample applications and demo notebooks
+8. Unit test templates.
 
 **It is mandatory for each Pull Request to include tests such as**:
 1. If the PR is for adding support for a model, the tests should include successful execution of the model post changes (the changes included as part of PR) on Pytorch and ONNXRT. Successful exit criteria is MSE between output of original model and updated model.
@@ -141,11 +166,11 @@ For more details about using ``QEfficient`` via Cloud AIxxx (AI100, AI200 and so
 
 ## Acknowledgements
 Thanks to:
-* HuggingFace transformers for work in LLM GenAI modeling implementation
-*  ONNX, Pytorch,  ONNXruntime community.
+* Hugging Face Transformers for LLM GenAI modeling implementations
+* ONNX, PyTorch, and ONNX Runtime communities.
 
 ## Support
-If you run into any problems with the code, please file Github issues directly to this repo.
+If you run into any problems with the code, please file GitHub issues directly to this repo.
 
 ## Contributing
 This project welcomes contributions and suggestions. Please check the License. Integration with a CLA Bot is underway.
