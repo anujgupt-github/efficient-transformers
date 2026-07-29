@@ -52,15 +52,53 @@ Efficient Transformers transform + cache/runtime adaptation
 ONNX export -> AOT compile -> Qualcomm Cloud AI inference
 ```
 
-## Start Here
+## Quick Start
 
-| Goal | Link |
-| --- | --- |
-| Install Efficient Transformers | [Quick Installation](#quick-installation) |
-| Run your first model | [Quick Start Guide](https://quic.github.io/efficient-transformers/source/quick_start.html) |
-| Check model coverage | [Validated Models](https://quic.github.io/efficient-transformers/source/validate.html) |
-| Browse examples | [Examples](examples) |
-| Add or request support | [Contributing](#contributing) |
+Install the library, then use the unified inference CLI to export, compile, and execute a supported model.
+Cloud AI Apps SDK setup and device visibility are covered in the [Linux Installation Guide](https://quic.github.io/efficient-transformers/source/installation.html).
+
+```bash
+python3.12 -m venv qeff_env
+source qeff_env/bin/activate
+pip install -U pip
+pip install git+https://github.com/quic/efficient-transformers
+
+python -m QEfficient.cloud.infer --help
+python -m QEfficient.cloud.infer \
+  --model_name gpt2 \
+  --batch_size 1 \
+  --prompt_len 32 \
+  --ctx_len 128 \
+  --num_cores 16 \
+  --device_group [0] \
+  --prompt "My name is" \
+  --mxfp6 \
+  --mos 1 \
+  --aic_enable_depth_first
+```
+
+For Python APIs and more CLI variants, see the [Quick Start Guide](https://quic.github.io/efficient-transformers/source/quick_start.html).
+
+## Model Coverage Snapshot
+
+| Workload | Example model families | Start with |
+| --- | --- | --- |
+| Text generation | Llama, Qwen, Qwen MoE, Gemma, GLM, GPT-OSS, Mistral, Mixtral | [Text generation examples](examples/text_generation) |
+| Vision-language | Qwen VL, Llama vision, InternVL, Molmo, Mistral vision | [Image-text-to-text examples](examples/image_text_to_text) |
+| Embeddings and reranking | Text embeddings, Qwen3-VL embedding, Qwen3-VL reranker | [Embedding examples](examples/embeddings), [reranker examples](examples/reranker) |
+| Audio | Whisper, wav2vec2 | [Audio examples](examples/audio) |
+| Diffusion | WAN video, FLUX image generation | [Diffusers examples](examples/diffusers) |
+
+See [Validated Models](https://quic.github.io/efficient-transformers/source/validate.html) for the full support matrix.
+
+## Explore by Use Case
+
+- **Run LLM inference**: start with [basic text generation](examples/text_generation/basic_inference.py) or the [text generation guide](examples/text_generation).
+- **Serve disaggregated workloads**: use the [disaggregated serving examples](examples/disagg_serving) for supported large-model flows.
+- **Run multimodal models**: use [image-text-to-text examples](examples/image_text_to_text) for VLM inference and compile flows.
+- **Generate embeddings or rerank results**: use [embeddings](examples/embeddings) and [reranker](examples/reranker) examples.
+- **Run diffusion and audio workloads**: use [diffusers](examples/diffusers) and [audio](examples/audio) examples.
+- **Onboard new model support**: follow the [onboarding guide examples](examples/onboarding_guide) and [contribution guide](CONTRIBUTING.md).
 
 ## Latest News :fire:
 
@@ -132,63 +170,49 @@ ONNX export -> AOT compile -> Qualcomm Cloud AI inference
 - [04/2024] Initial release of [efficient transformers](https://github.com/quic/efficient-transformers) for seamless inference on pre-trained LLMs.
 </details>
 
-## What Efficient Transformers Provides
-1. Reimplemented blocks from [Hugging Face Transformers](https://github.com/huggingface/transformers) that enable efficient on-device retention of intermediate states.
-2. Graph transformations to enable execution of key operations in lower precision
-3. Graph transformations to replace some operations to other mathematically equivalent operations
-4. Handling for under-flows and overflows in lower precision
-5. Patcher modules to map weights of original model's operations to updated model's operations
-6. Exporter modules to export model sources into `ONNX` graphs.
-7. Sample applications and demo notebooks
-8. Unit test templates.
-
-**It is mandatory for each Pull Request to include tests such as**:
-1. If the PR is for adding support for a model, the tests should include successful execution of the model post changes (the changes included as part of PR) on Pytorch and ONNXRT. Successful exit criteria is MSE between output of original model and updated model.
-2. If the PR modifies any common utilities, tests need to be included to execute tests of all models included in the library.
-
-
-## Quick Installation
+## Installation Details
 ```bash
-
 # Create Python virtual env and activate it. (Recommended Python 3.12)
 sudo apt install python3.12-venv
 python3.12 -m venv qeff_env
 source qeff_env/bin/activate
 pip install -U pip
 
-# Clone and Install the Efficient Transformers repository from the mainline branch
+# Install Efficient Transformers from the mainline branch
 pip install git+https://github.com/quic/efficient-transformers
 
-# Clone and Install the Efficient Transformers repository from a specific branch, tag or commit by appending @ref
-# Release branch (e.g., release/v1.20.0):
+# Install from a specific branch, tag, or commit by appending @ref
 pip install "git+https://github.com/quic/efficient-transformers@release/v1.20.0"
 
-# Or build wheel package using the below command.
+# Or build and install a local wheel
 pip install build wheel
 python -m build --wheel --outdir dist
 pip install dist/qefficient-0.0.1.dev0-py3-none-any.whl
+```
 
-``` 
+For full Cloud AI Apps SDK setup and runtime prerequisites, visit the [Linux Installation Guide](https://quic.github.io/efficient-transformers/source/installation.html).
 
-For more details about using Efficient Transformers via Cloud AIxxx (AI100, AI200 and so on) Apps SDK, visit [Linux Installation Guide](https://quic.github.io/efficient-transformers/source/installation.html)
+## Resources
 
-
-## Documentation
-
+* [Documentation](https://quic.github.io/efficient-transformers/)
 * [Quick Start Guide](https://quic.github.io/efficient-transformers/source/quick_start.html)
 * [QEFF API](https://quic.github.io/efficient-transformers/source/qeff_autoclasses.html)
 * [Validated Models](https://quic.github.io/efficient-transformers/source/validate.html)
-* [Models coming soon](https://quic.github.io/efficient-transformers/source/validate.html#models-coming-soon)
+* [Examples](examples)
+* [Contribution Guide](CONTRIBUTING.md)
 
 > Note: More details are here: https://quic.github.io/cloud-ai-sdk-pages/latest/Getting-Started/Model-Architecture-Support/Large-Language-Models/llm/
 
+## Support
+
+If you run into any problems with the code, please file [GitHub issues](https://github.com/quic/efficient-transformers/issues) directly to this repo. For contribution workflows, model onboarding expectations, and PR requirements, see [CONTRIBUTING.md](CONTRIBUTING.md).
+
 ## Acknowledgements
+
 Thanks to:
 * Hugging Face Transformers for LLM GenAI modeling implementations
 * ONNX, PyTorch, and ONNX Runtime communities.
 
-## Support
-If you run into any problems with the code, please file GitHub issues directly to this repo.
+## License
 
-## Contributing
-This project welcomes contributions and suggestions. Please check the License. Integration with a CLA Bot is underway.
+Efficient Transformers is licensed under the [BSD-3-Clause license](LICENSE).
