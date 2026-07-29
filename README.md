@@ -11,6 +11,24 @@
 # Efficient Transformers: Hugging Face Model Inference on Qualcomm Cloud AI
 ---
 
+<p align="center">
+  <a href="https://quic.github.io/efficient-transformers/">
+    <img src="https://img.shields.io/badge/Documentation-Read%20the%20Docs-blue" alt="Documentation" />
+  </a>
+  <a href="https://quic.github.io/efficient-transformers/source/quick_start.html">
+    <img src="https://img.shields.io/badge/Quick%20Start-Get%20Started-green" alt="Quick Start" />
+  </a>
+  <a href="https://quic.github.io/efficient-transformers/source/validate.html">
+    <img src="https://img.shields.io/badge/Validated%20Models-Model%20Coverage-orange" alt="Validated Models" />
+  </a>
+  <a href="examples">
+    <img src="https://img.shields.io/badge/Examples-Browse-purple" alt="Examples" />
+  </a>
+  <a href="LICENSE">
+    <img src="https://img.shields.io/badge/License-BSD--3--Clause-lightgrey" alt="License: BSD-3-Clause" />
+  </a>
+</p>
+
 Efficient Transformers adapts Hugging Face Transformers models for efficient inference on Qualcomm Cloud AI 100 and
 AI200 accelerators. It keeps model authoring close to upstream Transformers while handling the PyTorch to ONNX
 export, ahead-of-time compile, and on-device runtime path needed for production deployments.
