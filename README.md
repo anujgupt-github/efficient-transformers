@@ -208,6 +208,7 @@ For full Cloud AI Apps SDK setup and runtime prerequisites, visit the [Linux Ins
 * [QEFF API](https://quic.github.io/efficient-transformers/source/qeff_autoclasses.html)
 * [Validated Models](https://quic.github.io/efficient-transformers/source/validate.html)
 * [Examples](examples)
+* [Qualcomm Data Center](https://www.qualcomm.com/data-center)
 * [Contribution Guide](CONTRIBUTING.md)
 
 > Note: More details are here: https://quic.github.io/cloud-ai-sdk-pages/latest/Getting-Started/Model-Architecture-Support/Large-Language-Models/llm/
