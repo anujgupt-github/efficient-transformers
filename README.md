@@ -54,7 +54,7 @@ ONNX export -> AOT compile -> Qualcomm Cloud AI inference
 
 ## Quick Start
 
-Install the library, then use the unified inference CLI to export, compile, and execute a supported model.
+Install the library, then use the Python APIs for model transformation, export, compile, and execution control.
 Cloud AI Apps SDK setup and device visibility are covered in the [Linux Installation Guide](https://quic.github.io/efficient-transformers/source/installation.html).
 
 ```bash
@@ -62,22 +62,21 @@ python3.12 -m venv qeff_env
 source qeff_env/bin/activate
 pip install -U pip
 pip install git+https://github.com/quic/efficient-transformers
-
-python -m QEfficient.cloud.infer --help
-python -m QEfficient.cloud.infer \
-  --model_name gpt2 \
-  --batch_size 1 \
-  --prompt_len 32 \
-  --ctx_len 128 \
-  --num_cores 16 \
-  --device_group [0] \
-  --prompt "My name is" \
-  --mxfp6 \
-  --mos 1 \
-  --aic_enable_depth_first
 ```
 
-For Python APIs and more CLI variants, see the [Quick Start Guide](https://quic.github.io/efficient-transformers/source/quick_start.html).
+```python
+from QEfficient import QEFFAutoModelForCausalLM
+
+model_name = "gpt2"
+qeff_model = QEFFAutoModelForCausalLM.from_pretrained(model_name)
+
+qpc_path = qeff_model.compile(
+    num_cores=16,
+    mxfp6_matmul=True,
+)
+```
+
+For end-to-end examples, execution snippets, and CLI alternatives, see the [Quick Start Guide](https://quic.github.io/efficient-transformers/source/quick_start.html).
 
 ## Model Coverage Snapshot
 
@@ -99,6 +98,16 @@ See [Validated Models](https://quic.github.io/efficient-transformers/source/vali
 - **Generate embeddings or rerank results**: use [embeddings](examples/embeddings) and [reranker](examples/reranker) examples.
 - **Run diffusion and audio workloads**: use [diffusers](examples/diffusers) and [audio](examples/audio) examples.
 - **Onboard new model support**: follow the [onboarding guide examples](examples/onboarding_guide) and [contribution guide](CONTRIBUTING.md).
+
+## Contributor Skills
+
+Efficient Transformers includes local skill guides for AI-assisted development workflows under [skills_studio/skills](skills_studio/skills):
+
+- [Model onboarding](skills_studio/skills/qeff-model-onboarding/SKILL.md): classify a new architecture, reuse the closest wrapper family, wire export/runtime/cache, and validate support.
+- [Transform authoring](skills_studio/skills/qeff-transform-authoring/SKILL.md): add or review module mappers, mutators, external method mappers, and transform tests.
+- [Transformers mainline rebase](skills_studio/skills/transformers-mainline-rebase/SKILL.md): rebase downstream wrappers while preserving PyTorch, ONNX, and runtime parity.
+
+These skills are contributor workflows, not runtime APIs. For human-facing contribution rules, see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Latest News :fire:
 
