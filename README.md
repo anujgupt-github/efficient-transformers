@@ -29,8 +29,7 @@
   </a>
 </p>
 
-Efficient Transformers adapts Hugging Face Transformers models for efficient inference on Qualcomm Cloud AI 100 and
-AI200 accelerators. It keeps model authoring close to upstream Transformers while handling the PyTorch to ONNX
+Efficient Transformers adapts Hugging Face Transformers models for efficient inference on Qualcomm Cloud AI Accelerators. It keeps model authoring close to upstream Transformers while handling the PyTorch to ONNX
 export, ahead-of-time compile, and on-device runtime path needed for production deployments.
 
 ## Why Efficient Transformers?
