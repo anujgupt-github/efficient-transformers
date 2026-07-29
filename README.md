@@ -8,19 +8,19 @@
 
 
 ---
-# QEfficient: Hugging Face Model Inference on Qualcomm Cloud AI
+# Efficient Transformers: Hugging Face Model Inference on Qualcomm Cloud AI
 ---
 
-QEfficient adapts Hugging Face Transformers models for efficient inference on Qualcomm Cloud AI 100 and
+Efficient Transformers adapts Hugging Face Transformers models for efficient inference on Qualcomm Cloud AI 100 and
 AI200 accelerators. It keeps model authoring close to upstream Transformers while handling the PyTorch to ONNX
 export, ahead-of-time compile, and on-device runtime path needed for production deployments.
 
-## Why QEfficient?
+## Why Efficient Transformers?
 
-- **Bring your HF models**: transform supported LLM, VLM, embedding, audio, and diffusion models into QEfficient wrappers.
+- **Bring your HF models**: transform supported LLM, VLM, embedding, audio, and diffusion models into Efficient Transformers wrappers.
 - **Deploy on Qualcomm Cloud AI**: export ONNX graphs, compile accelerator artifacts, and run generated models on AI 100/AI200.
 - **Stay close to upstream**: preserve PyTorch behavior while adding cache, graph, precision, and runtime optimizations.
-- **Validate the path**: compare HF PyTorch, QEfficient PyTorch, ONNXRuntime, and device outputs before deployment.
+- **Validate the path**: compare HF PyTorch, Efficient Transformers PyTorch, ONNXRuntime, and device outputs before deployment.
 
 ## Deployment Flow
 
@@ -28,7 +28,7 @@ export, ahead-of-time compile, and on-device runtime path needed for production 
 Hugging Face model
       |
       v
-QEfficient transform + cache/runtime adaptation
+Efficient Transformers transform + cache/runtime adaptation
       |
       v
 ONNX export -> AOT compile -> Qualcomm Cloud AI inference
@@ -38,7 +38,7 @@ ONNX export -> AOT compile -> Qualcomm Cloud AI inference
 
 | Goal | Link |
 | --- | --- |
-| Install QEfficient | [Quick Installation](#quick-installation) |
+| Install Efficient Transformers | [Quick Installation](#quick-installation) |
 | Run your first model | [Quick Start Guide](https://quic.github.io/efficient-transformers/source/quick_start.html) |
 | Check model coverage | [Validated Models](https://quic.github.io/efficient-transformers/source/validate.html) |
 | Browse examples | [Examples](examples) |
@@ -114,7 +114,7 @@ ONNX export -> AOT compile -> Qualcomm Cloud AI inference
 - [04/2024] Initial release of [efficient transformers](https://github.com/quic/efficient-transformers) for seamless inference on pre-trained LLMs.
 </details>
 
-## What QEfficient Provides
+## What Efficient Transformers Provides
 1. Reimplemented blocks from [Hugging Face Transformers](https://github.com/huggingface/transformers) that enable efficient on-device retention of intermediate states.
 2. Graph transformations to enable execution of key operations in lower precision
 3. Graph transformations to replace some operations to other mathematically equivalent operations
@@ -138,10 +138,10 @@ python3.12 -m venv qeff_env
 source qeff_env/bin/activate
 pip install -U pip
 
-# Clone and Install the QEfficient repository from the mainline branch
+# Clone and Install the Efficient Transformers repository from the mainline branch
 pip install git+https://github.com/quic/efficient-transformers
 
-# Clone and Install the QEfficient repository from a specific branch, tag or commit by appending @ref
+# Clone and Install the Efficient Transformers repository from a specific branch, tag or commit by appending @ref
 # Release branch (e.g., release/v1.20.0):
 pip install "git+https://github.com/quic/efficient-transformers@release/v1.20.0"
 
@@ -152,7 +152,7 @@ pip install dist/qefficient-0.0.1.dev0-py3-none-any.whl
 
 ``` 
 
-For more details about using ``QEfficient`` via Cloud AIxxx (AI100, AI200 and so on) Apps SDK, visit [Linux Installation Guide](https://quic.github.io/efficient-transformers/source/installation.html)
+For more details about using Efficient Transformers via Cloud AIxxx (AI100, AI200 and so on) Apps SDK, visit [Linux Installation Guide](https://quic.github.io/efficient-transformers/source/installation.html)
 
 
 ## Documentation
