@@ -25,13 +25,23 @@ properties asserted here are the ones a wrong exclude list would violate:
     that motivates having a second evidence source at all.
   - degenerate inputs raise instead of returning a plausible number: an empty stream, an
     all-zero activation, a null-space weight, a NaN.
+  - candidate enumeration reaches the tensors a module-centric walk misses (3-D expert
+    stacks, bare-parameter routers), resolves the contracted axis by observation rather
+    than convention, and refuses to guess when the shape is ambiguous. A score is only as
+    correct as the axis it was contracted over, which is why this lives with the math.
 
 All tests run on CPU in seconds with no model downloads.
 """
 
 import pytest
 import torch
+from torch import nn
 
+from QEfficient.quantization.candidates import (
+    WeightCandidate,
+    enumerate_candidates,
+    resolve_contract_dim,
+)
 from QEfficient.quantization.formats import get_format, quantize_blocks
 from QEfficient.quantization.hessian import (
     DEFAULT_RIDGE,
@@ -619,3 +629,281 @@ def test_outlier_stats_may_be_read_repeatedly_while_streaming():
     accumulator.update(spiked)
     assert accumulator.stats().ratio > 10.0
     assert accumulator.num_samples == 8
+
+
+# --------------------------------------------------------------------------------------
+# Candidate enumeration: the tensors a module-centric walk never sees
+# --------------------------------------------------------------------------------------
+
+# The two aliasing conventions the QEff MoE wrappers actually use, reduced to the smallest
+# shape that still distinguishes them. Both register derived projections alongside the
+# checkpoint parameters they replace; they differ in whether the derived ones are views or
+# copies, which is exactly what makes storage identity insufficient as a dedupe rule.
+EXPERTS, HIDDEN, INTERMEDIATE = 4, 8, 6
+
+
+class _ViewDerivedExperts(nn.Module):
+    """Qwen3.5 convention: derived projections are transposed *views* over the parent."""
+
+    def __init__(self):
+        super().__init__()
+        self.gate_up_proj = nn.Parameter(torch.randn(EXPERTS, 2 * INTERMEDIATE, HIDDEN))
+        self.down_proj = nn.Parameter(torch.randn(EXPERTS, HIDDEN, INTERMEDIATE))
+        gate_up = self.gate_up_proj.detach()
+        self.gate_proj = nn.Parameter(gate_up[:, :INTERMEDIATE, :].transpose(1, 2), requires_grad=False)
+        self.up_proj = nn.Parameter(gate_up[:, INTERMEDIATE:, :].transpose(1, 2), requires_grad=False)
+        self.down_proj_t = nn.Parameter(self.down_proj.detach().transpose(1, 2), requires_grad=False)
+
+
+class _CopyDerivedExperts(nn.Module):
+    """gpt_oss convention: derived projections are ``.detach().clone()`` *copies*, and the
+    parent stays live because a second forward path still reads it."""
+
+    def __init__(self):
+        super().__init__()
+        self.gate_up_proj = nn.Parameter(torch.randn(EXPERTS, HIDDEN, 2 * INTERMEDIATE))
+        self.gate_proj = nn.Parameter(self.gate_up_proj[:, :, :INTERMEDIATE].detach().clone())
+        self.up_proj = nn.Parameter(self.gate_up_proj[:, :, INTERMEDIATE:].detach().clone())
+
+
+class _MoeBlock(nn.Module):
+    """An expert stack plus a bare-parameter router plus an ordinary Linear, i.e. all three
+    shapes the enumerator has to handle at once."""
+
+    def __init__(self):
+        super().__init__()
+        self.experts = _ViewDerivedExperts()
+        self.router_weight = nn.Parameter(torch.randn(EXPERTS, HIDDEN))
+        self.shared = nn.Linear(HIDDEN, INTERMEDIATE, bias=False)
+
+
+def _widths(**overrides):
+    """Per-tensor activation widths. Defaults are the widths each tensor really receives in
+    ``QEffQwen3_5MoeSparseMoeBlock.forward``."""
+    widths = {
+        "experts.gate_proj": HIDDEN,
+        "experts.up_proj": HIDDEN,
+        "experts.down_proj_t": INTERMEDIATE,
+        "router_weight": HIDDEN,
+        "shared.weight": HIDDEN,
+    }
+    widths.update(overrides)
+    return widths
+
+
+_LIVE = ("experts.gate_proj", "experts.up_proj", "experts.down_proj_t", "router_weight", "shared.weight")
+
+
+def test_enumeration_reaches_experts_and_router_that_nn_linear_walk_misses():
+    """The gap that motivates parameter-centric enumeration: an ``isinstance(m, nn.Linear)``
+    walk finds one tensor out of five, and neither of the two that matter most."""
+    model = _MoeBlock()
+
+    linear_weights = [f"{name}.weight" for name, m in model.named_modules() if isinstance(m, nn.Linear)]
+    assert linear_weights == ["shared.weight"]
+
+    found = {c.fqn for c in enumerate_candidates(model, _widths(), live_fqns=_LIVE)}
+    assert found == set(_LIVE)
+    assert "router_weight" in found
+    assert "experts.gate_proj" in found
+
+
+def test_contract_dim_is_observed_not_assumed_across_both_orientations():
+    """The same logical weight contracts on a different axis depending on wrapper
+    convention, so a fixed-position rule is right for one and silently wrong for the other."""
+    hf_style = torch.randn(EXPERTS, 2 * INTERMEDIATE, HIDDEN)  # HF: contracts last
+    qeff_style = hf_style[:, :INTERMEDIATE, :].transpose(1, 2)  # QEff: contracts axis 1
+
+    assert resolve_contract_dim(hf_style, HIDDEN, group_axis=0) == 2
+    assert resolve_contract_dim(qeff_style, HIDDEN, group_axis=0) == 1
+
+
+def test_sibling_expert_tensors_contract_over_different_widths():
+    """``down_proj_t`` receives ``I``, not ``H``. Resolving every tensor in a block against a
+    single ``hidden_size`` puts the wrong axis on this one whenever ``H != I``."""
+    candidates = {c.fqn: c for c in enumerate_candidates(_MoeBlock(), _widths(), live_fqns=_LIVE)}
+
+    assert candidates["experts.gate_proj"].contract_size == HIDDEN
+    assert candidates["experts.down_proj_t"].contract_size == INTERMEDIATE
+    assert candidates["experts.down_proj_t"].contract_dim == 1
+
+    # What a hidden_size-keyed rule would have picked instead, on the same tensor.
+    down_proj_t = candidates["experts.down_proj_t"].parameter
+    assert resolve_contract_dim(down_proj_t, HIDDEN, group_axis=0) == 2
+
+
+def test_ambiguous_contracted_axis_raises_rather_than_guessing():
+    """With ``H == I`` two axes match the width. Picking either produces a confidently wrong
+    ``s_L`` with no error, so shape-only resolution must refuse."""
+    square = torch.randn(EXPERTS, HIDDEN, HIDDEN)
+    with pytest.raises(ValueError, match="ambiguous"):
+        resolve_contract_dim(square, HIDDEN, group_axis=0)
+
+
+def test_activation_width_that_belongs_to_no_axis_raises():
+    """Guards against a mis-wired hook handing one tensor another tensor's width."""
+    with pytest.raises(ValueError, match="no axis"):
+        resolve_contract_dim(torch.randn(EXPERTS, HIDDEN, INTERMEDIATE), 999, group_axis=0)
+
+
+def test_dead_aliases_are_dropped_by_liveness_not_by_storage():
+    """Five named expert parameters collapse to the three the exported graph contains.
+
+    Storage identity cannot do this job: the view convention aliases its parent (so a
+    pointer-keyed rule would also have to pick a winner within the group), and the copy
+    convention produces distinct storages for tensors that are still redundant, giving no
+    signal at all. Only the exported graph knows which names it reads.
+    """
+    view_model = _ViewDerivedExperts()
+    assert len(list(view_model.named_parameters())) == 5
+    live = ("gate_proj", "up_proj", "down_proj_t")
+    kept = enumerate_candidates(
+        view_model,
+        {"gate_proj": HIDDEN, "up_proj": HIDDEN, "down_proj_t": INTERMEDIATE},
+        live_fqns=live,
+    )
+    assert tuple(c.fqn for c in kept) == live
+
+    copy_model = _CopyDerivedExperts()
+    storages = {p.untyped_storage().data_ptr() for _, p in copy_model.named_parameters()}
+    assert len(storages) == 3, "copies do not alias, so storage cannot identify the dead one"
+    kept = enumerate_candidates(
+        copy_model,
+        {"gate_proj": HIDDEN, "up_proj": HIDDEN},
+        live_fqns=("gate_proj", "up_proj"),
+    )
+    assert tuple(c.fqn for c in kept) == ("gate_proj", "up_proj")
+
+
+def test_sibling_views_over_one_storage_are_scored_as_distinct_tensors():
+    """``gate_proj`` and ``up_proj`` have identical shape and dtype and share a storage pointer,
+    so anything keyed on that pointer would collapse two different weights into one."""
+    experts = _ViewDerivedExperts()
+    gate, up = experts.gate_proj, experts.up_proj
+    assert gate.shape == up.shape and gate.dtype == up.dtype
+    assert gate.untyped_storage().data_ptr() == up.untyped_storage().data_ptr()
+    assert not torch.equal(gate.contiguous(), up.contiguous())
+
+    scored = enumerate_candidates(
+        experts,
+        {"gate_proj": HIDDEN, "up_proj": HIDDEN},
+        live_fqns=("gate_proj", "up_proj"),
+    )
+    assert [c.fqn for c in scored] == ["gate_proj", "up_proj"]
+    assert not torch.equal(scored[0].expert_slice(0), scored[1].expert_slice(0))
+
+
+def test_expert_slice_normalizes_both_orientations_to_out_by_contract():
+    """Scoring is defined on ``(out_features, in_features)``. Two wrappers storing the same
+    logical weight differently must yield the same matrix here, or one of them gets a
+    transposed Hessian and a meaningless score."""
+    weight = torch.randn(EXPERTS, INTERMEDIATE, HIDDEN)  # contracts last
+    transposed = weight.transpose(1, 2).contiguous()  # contracts axis 1
+
+    as_stored = WeightCandidate("a", weight, contract_dim=2, group_axis=0)
+    as_transposed = WeightCandidate("b", transposed, contract_dim=1, group_axis=0)
+
+    for expert in range(EXPERTS):
+        left, right = as_stored.expert_slice(expert), as_transposed.expert_slice(expert)
+        assert left.shape == (INTERMEDIATE, HIDDEN)
+        assert torch.equal(left, right)
+
+
+def test_expert_slices_feed_one_shared_hessian():
+    """A 3-D stack is ``E`` 2-D problems sharing one Hessian: every slice must present the
+    same contracted width, which is what makes a single accumulator legitimate."""
+    candidate = WeightCandidate(
+        "experts.gate_proj",
+        torch.randn(EXPERTS, HIDDEN, INTERMEDIATE),
+        contract_dim=1,
+        group_axis=0,
+    )
+    assert candidate.num_experts == EXPERTS
+    assert candidate.contract_size == HIDDEN
+
+    accumulator = _fit(FullHessian(HIDDEN), torch.randn(64, HIDDEN, generator=_generator()))
+    mx = get_format("mxfp4_e2m1")
+    for expert in range(candidate.num_experts):
+        weight = candidate.expert_slice(expert)
+        assert weight.shape[-1] == HIDDEN
+        score = sensitivity(weight, quantize_blocks(weight, mx), accumulator)
+        assert score >= 0.0
+
+
+def test_two_dimensional_candidate_needs_no_expert_axis():
+    """An ordinary Linear weight is the degenerate case and must not acquire a group axis."""
+    candidate = WeightCandidate("shared.weight", torch.randn(INTERMEDIATE, HIDDEN), 1, None)
+    assert candidate.num_experts == 1
+    assert candidate.expert_slice(0).shape == (INTERMEDIATE, HIDDEN)
+    with pytest.raises(IndexError):
+        candidate.expert_slice(1)
+
+
+def test_one_dimensional_parameters_are_not_candidates():
+    """Biases and norm scales are not matmul weights; lattice rule 1 excludes them and
+    enumeration must not offer them in the first place."""
+
+    class WithBias(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.proj = nn.Linear(HIDDEN, INTERMEDIATE, bias=True)
+            self.scale = nn.Parameter(torch.ones(HIDDEN))
+
+    found = {c.fqn for c in enumerate_candidates(WithBias(), {"proj.weight": HIDDEN})}
+    assert found == {"proj.weight"}
+
+
+def test_enumeration_order_follows_named_parameters_not_the_liveness_list():
+    """The manifest's ordering guarantee rests on this.
+
+    The order is ``named_parameters()``'s, which for a root-level parameter beside a submodule
+    is not the order ``live_fqns`` happens to be written in -- ``router_weight`` precedes
+    ``experts.*``. Asserting against the model's own walk rather than a literal keeps the
+    guarantee stated as what it is: deterministic, and inherited from PyTorch.
+    """
+    model = _MoeBlock()
+    expected = [fqn for fqn, _ in model.named_parameters() if fqn in _LIVE]
+    first = [c.fqn for c in enumerate_candidates(model, _widths(), live_fqns=_LIVE)]
+    second = [c.fqn for c in enumerate_candidates(model, _widths(), live_fqns=_LIVE)]
+
+    assert first == second == expected
+    assert set(first) == set(_LIVE)
+    assert first != list(_LIVE), "fixture no longer distinguishes walk order from list order"
+
+
+def test_missing_activation_width_raises_rather_than_defaulting():
+    """A tensor with no recorded width has no observed contracted axis. Defaulting here is
+    exactly the silent-wrong-axis failure this module exists to prevent."""
+    widths = _widths()
+    del widths["experts.gate_proj"]
+    with pytest.raises(ValueError, match="no recorded activation width"):
+        enumerate_candidates(_MoeBlock(), widths, live_fqns=("experts.gate_proj",))
+
+
+def test_live_fqns_naming_an_absent_parameter_raises():
+    """Catches a stale binding list rather than silently enumerating fewer tensors."""
+    with pytest.raises(ValueError, match="absent from the model"):
+        enumerate_candidates(_MoeBlock(), _widths(), live_fqns=("experts.nonexistent",))
+
+
+@pytest.mark.parametrize(
+    "kwargs, match",
+    [
+        ({"contract_dim": 5, "group_axis": 0}, "out of range"),
+        ({"contract_dim": 1, "group_axis": 1}, "cannot both be"),
+        ({"contract_dim": 1, "group_axis": None}, "must name its expert axis"),
+    ],
+)
+def test_malformed_candidates_are_rejected_at_construction(kwargs, match):
+    """Axis bookkeeping is the one thing a wrong score cannot be distinguished from, so it
+    is validated where the object is built, not where it is consumed."""
+    with pytest.raises(ValueError, match=match):
+        WeightCandidate("x", torch.randn(EXPERTS, HIDDEN, INTERMEDIATE), **kwargs)
+
+
+@pytest.mark.parametrize("shape", [(HIDDEN,), (2, 2, 2, 2)])
+def test_unscorable_ranks_are_rejected(shape):
+    """Rank 1 is not a matmul weight; rank 4 has no precedent in the wrappers in scope and
+    is refused rather than guessed at."""
+    with pytest.raises(ValueError, match="not scorable"):
+        WeightCandidate("x", torch.randn(*shape), contract_dim=0, group_axis=None)

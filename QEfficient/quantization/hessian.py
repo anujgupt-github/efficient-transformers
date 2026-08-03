@@ -6,38 +6,27 @@
 # -----------------------------------------------------------------------------
 """Per-layer local Hessian accumulation and the sensitivity metric it feeds.
 
-The harness scores a candidate tensor by how much the layer's *output* moves when the
-tensor is quantized, measured in the metric induced by the layer's own input
-distribution:
+A candidate tensor is scored by how much the layer's *output* moves when the tensor is
+quantized, measured in the metric induced by the layer's own input distribution:
 
     H   = (1 / K) * X^T X                      (n x n, n = in_features, K = tokens seen)
     s_L = trace(dW @ H @ dW^T) / trace(W @ H @ W^T)
 
-with ``dW = quantize(W) - W``. This is GPTQ's metric (arXiv:2210.17323) used as a
-*score* rather than as the objective of a solver -- no weight update is performed.
+with ``dW = quantize(W) - W``. This is GPTQ's metric (arXiv:2210.17323) used as a *score*
+rather than as a solver's objective -- no weight update is performed.
 
-``H`` is the reason this module needs care rather than three lines: it is O(n^2) and it
-is accumulated for every candidate tensor. At n=4096 that is 64 MB, and a fused QKV
-projection on a wide model reaches n=16384, or 1 GB -- per layer. So the accumulator is
-not a single implementation but three, selected by an explicit memory rule
-(:func:`select_mode`) and recorded per module in the manifest:
+``H`` is O(n^2) and is accumulated per candidate tensor: 64 MB at n=4096, and 1 GB for a fused
+QKV projection at n=16384. So there are three accumulators rather than one, chosen by an explicit
+memory rule (:func:`select_mode`) and recorded per module in the manifest:
+:class:`FullHessian` (exact), :class:`BlockDiagonalHessian` (exact within ``block_size`` columns),
+and :class:`DiagonalHessian` (per-channel only). The block-diagonal floor of 32 matches the MX
+block size: quantization error is correlated inside a block because the block shares one E8M0
+exponent and much less so across blocks, so block-diagonal curvature retains the dominant term of
+``dW^T H dW`` for this specific quantizer.
 
-* :class:`FullHessian` -- exact.
-* :class:`BlockDiagonalHessian` -- exact within ``block_size``-column blocks. The
-  default floor of 32 is not arbitrary: MX quantization error is *correlated inside a
-  32-element block* because the block shares one E8M0 exponent, and much less so across
-  blocks, so block-diagonal curvature retains the dominant term of ``dW^T H dW`` for
-  this specific quantizer.
-* :class:`DiagonalHessian` -- per-channel curvature only.
-
-Two invariants the callers depend on, and which the tests pin:
-
-* ``s_L`` is scale-free in ``W`` and in ``H``: it is a ratio of two quadratic forms in
-  the same metric, so doubling either leaves it unchanged. This is what makes a single
-  ``tau`` meaningful across layers of different widths.
-* ``s_L`` values from *different* modes are not comparable to each other. Extrapolation
-  groups are therefore keyed on the mode as well as the role, and a mode change inside a
-  group forces that group to be measured rather than extrapolated.
+``s_L`` values from *different* modes are not comparable to each other, so extrapolation groups
+are keyed on mode as well as role, and a mode change inside a group forces that group to be
+measured rather than extrapolated.
 """
 
 from abc import ABC, abstractmethod
@@ -80,7 +69,6 @@ class HessianSpec:
     n: int
     block_size: Optional[int]
     bytes_required: int
-    budget_bytes: int
 
     @property
     def label(self) -> str:
@@ -93,29 +81,21 @@ class HessianSpec:
 def select_mode(n: int, budget_bytes: int, min_block_size: int = MIN_BLOCK_SIZE) -> HessianSpec:
     """Choose the highest-fidelity accumulation mode that fits ``budget_bytes``.
 
-    Deterministic and total: the same ``(n, budget_bytes)`` always yields the same spec,
-    which is what lets the manifest record a mode instead of a memory measurement.
-
-    Args:
-        n: Input width of the layer, i.e. the side length of the full Hessian.
-        budget_bytes: Per-layer ceiling on Hessian storage.
-        min_block_size: Block-diagonal widths below this degrade to ``diag``.
-
-    Returns:
-        The selected :class:`HessianSpec`.
+    Deterministic and total: the same ``(n, budget_bytes)`` always yields the same spec, which
+    is what lets the manifest record a mode instead of a memory measurement. ``n`` is the layer's
+    input width; block-diagonal widths below ``min_block_size`` degrade to ``diag``.
 
     Raises:
-        ValueError: if ``n`` is not positive, or if even the diagonal exceeds the
-            budget. The diagonal is the floor of this ladder, so a budget below it is a
-            configuration error -- quietly overrunning a stated ceiling is the failure
-            this selection rule exists to prevent.
+        ValueError: if ``n`` is not positive, or if even the diagonal exceeds the budget. The
+            diagonal is the floor of this ladder, so a budget below it is a configuration error;
+            quietly overrunning a stated ceiling is what this rule exists to prevent.
     """
     if n <= 0:
         raise ValueError(f"n must be positive, got {n}")
 
     full_bytes = n * n * _BYTES_PER_FP32
     if full_bytes <= budget_bytes:
-        return HessianSpec(HessianMode.FULL, n, None, full_bytes, budget_bytes)
+        return HessianSpec(HessianMode.FULL, n, None, full_bytes)
 
     # Largest power of two b <= n whose block-diagonal fits. Powers of two keep the
     # choice coarse and reproducible rather than tuned to the exact budget.
@@ -128,7 +108,6 @@ def select_mode(n: int, budget_bytes: int, min_block_size: int = MIN_BLOCK_SIZE)
             n,
             block_size,
             blocks * block_size * block_size * _BYTES_PER_FP32,
-            budget_bytes,
         )
 
     diag_bytes = n * _BYTES_PER_FP32
@@ -137,7 +116,7 @@ def select_mode(n: int, budget_bytes: int, min_block_size: int = MIN_BLOCK_SIZE)
             f"budget_bytes={budget_bytes} cannot hold even a diagonal Hessian for n={n} "
             f"({diag_bytes} bytes). Raise the budget; there is no lower-memory mode."
         )
-    return HessianSpec(HessianMode.DIAG, n, None, diag_bytes, budget_bytes)
+    return HessianSpec(HessianMode.DIAG, n, None, diag_bytes)
 
 
 class HessianAccumulator(ABC):
@@ -172,9 +151,7 @@ class HessianAccumulator(ABC):
     def update(self, activations: torch.Tensor) -> None:
         """Fold one batch of layer inputs into the accumulator.
 
-        Args:
-            activations: Any shape whose last axis is ``n``; leading axes are flattened,
-                so ``(batch, seq, n)`` and ``(batch * seq, n)`` are equivalent.
+        Any shape whose last axis is ``n`` is accepted; leading axes are flattened.
         """
         if self._finalized:
             raise RuntimeError("update() after finalize(); create a new accumulator instead")
@@ -190,16 +167,13 @@ class HessianAccumulator(ABC):
     def finalize(self, ridge: float = DEFAULT_RIDGE) -> "HessianAccumulator":
         """Normalize by token count and apply ridge regularization.
 
-        Ridge is ``H += ridge * trace(H) / n * I``, which is scale-relative and so does
-        not change ``s_L`` for a well-conditioned ``H``; it exists to keep the
-        denominator non-zero when the calibration set is rank-deficient.
-
-        Returns:
-            ``self``, so ``acc.finalize().quadratic_form(dW)`` reads in one line.
+        Ridge is ``H += ridge * trace(H) / n * I``, scale-relative and so nearly invisible for a
+        well-conditioned ``H``; it exists to keep the denominator non-zero when the calibration
+        set is rank-deficient. Returns ``self``, so the call chains in one line.
 
         Raises:
-            RuntimeError: if no samples were seen. An empty calibration stream must not
-                produce a Hessian of zeros that scores every tensor as insensitive.
+            RuntimeError: if no samples were seen. An empty calibration stream must not produce
+                a Hessian of zeros that scores every tensor as insensitive.
         """
         if self._finalized:
             raise RuntimeError("finalize() called twice")
@@ -217,12 +191,8 @@ class HessianAccumulator(ABC):
     def quadratic_form(self, delta: torch.Tensor) -> torch.Tensor:
         """``trace(delta @ H @ delta.T)``, computed without forming an ``out x out`` matrix.
 
-        Args:
-            delta: ``(out_features, n)``, or ``(n,)`` for a single row.
-
-        Returns:
-            Scalar float32 tensor. Non-negative up to float32 rounding, since ``H`` is
-            positive semi-definite by construction.
+        ``delta`` is ``(out_features, n)``, or ``(n,)`` for a single row. The result is
+        non-negative up to float32 rounding, since ``H`` is positive semi-definite.
         """
         if not self._finalized:
             raise RuntimeError("quadratic_form() before finalize(); the Hessian is not yet normalized")
@@ -251,10 +221,9 @@ class HessianAccumulator(ABC):
 class FullHessian(HessianAccumulator):
     """Exact ``n x n`` local Hessian. ``n**2 * 4`` bytes."""
 
-    def __init__(self, n: int, budget_bytes: Optional[int] = None):
+    def __init__(self, n: int):
         super().__init__(n)
-        required = n * n * _BYTES_PER_FP32
-        self._spec = HessianSpec(HessianMode.FULL, n, None, required, budget_bytes if budget_bytes else required)
+        self._spec = HessianSpec(HessianMode.FULL, n, None, n * n * _BYTES_PER_FP32)
         self.hessian = torch.zeros(n, n, dtype=torch.float32)
 
     @property
@@ -286,16 +255,15 @@ class BlockDiagonalHessian(HessianAccumulator):
     too.
     """
 
-    def __init__(self, n: int, block_size: int, budget_bytes: Optional[int] = None):
+    def __init__(self, n: int, block_size: int):
         super().__init__(n)
         if block_size <= 0:
             raise ValueError(f"block_size must be positive, got {block_size}")
         self.block_size = block_size
         self.num_blocks = -(-n // block_size)
         self._padded_n = self.num_blocks * block_size
-        required = self.num_blocks * block_size * block_size * _BYTES_PER_FP32
         self._spec = HessianSpec(
-            HessianMode.BLOCKDIAG, n, block_size, required, budget_bytes if budget_bytes else required
+            HessianMode.BLOCKDIAG, n, block_size, self.num_blocks * block_size * block_size * _BYTES_PER_FP32
         )
         self.blocks = torch.zeros(self.num_blocks, block_size, block_size, dtype=torch.float32)
 
@@ -335,10 +303,9 @@ class DiagonalHessian(HessianAccumulator):
     outright failure.
     """
 
-    def __init__(self, n: int, budget_bytes: Optional[int] = None):
+    def __init__(self, n: int):
         super().__init__(n)
-        required = n * _BYTES_PER_FP32
-        self._spec = HessianSpec(HessianMode.DIAG, n, None, required, budget_bytes if budget_bytes else required)
+        self._spec = HessianSpec(HessianMode.DIAG, n, None, n * _BYTES_PER_FP32)
         self.diagonal = torch.zeros(n, dtype=torch.float32)
 
     @property
@@ -370,32 +337,24 @@ def make_accumulator(n: int, budget_bytes: int, min_block_size: int = MIN_BLOCK_
     """
     spec = select_mode(n, budget_bytes, min_block_size)
     if spec.mode is HessianMode.FULL:
-        return FullHessian(n, budget_bytes)
+        return FullHessian(n)
     if spec.mode is HessianMode.BLOCKDIAG:
-        return BlockDiagonalHessian(n, spec.block_size, budget_bytes)
-    return DiagonalHessian(n, budget_bytes)
+        return BlockDiagonalHessian(n, spec.block_size)
+    return DiagonalHessian(n)
 
 
 def sensitivity(weight: torch.Tensor, quantized_weight: torch.Tensor, accumulator: HessianAccumulator) -> float:
     """Relative Hessian-weighted output error from quantizing ``weight``.
 
-    ``s_L = trace(dW H dW^T) / trace(W H W^T)`` with ``dW = quantized_weight - weight``.
-    Scale-free in both ``weight`` and ``H``, which is what makes one ``tau`` comparable
-    across layers of different widths.
-
-    Args:
-        weight: ``(out_features, in_features)`` original weight.
-        quantized_weight: Same shape, after a fake-quant round trip.
-        accumulator: A finalized accumulator for this layer's inputs.
-
-    Returns:
-        Non-negative float. ``0.0`` exactly when the quantization is lossless.
+    ``s_L = trace(dW H dW^T) / trace(W H W^T)`` with ``dW = quantized_weight - weight``, over a
+    finalized ``accumulator`` for this layer's inputs. Scale-free in both ``weight`` and ``H``,
+    which is what makes one ``tau`` comparable across layers of different widths. Returns
+    ``0.0`` exactly when the quantization is lossless.
 
     Raises:
-        ValueError: on a shape mismatch, or if the denominator is non-positive -- that
-            means the weight lies in the null space of the measured curvature, so no
-            ratio is defined and the layer must be reported as unmeasurable rather than
-            handed a fabricated score.
+        ValueError: on a shape mismatch, or if the denominator is non-positive -- the weight
+            then lies in the null space of the measured curvature, so no ratio is defined and
+            the layer must be reported as unmeasurable rather than handed a fabricated score.
     """
     if weight.shape != quantized_weight.shape:
         raise ValueError(f"shape mismatch: weight {tuple(weight.shape)} vs quantized {tuple(quantized_weight.shape)}")

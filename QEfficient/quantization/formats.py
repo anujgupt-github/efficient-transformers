@@ -6,36 +6,27 @@
 # -----------------------------------------------------------------------------
 """OCP Microscaling (MX) low-precision format registry and simulation.
 
-Every sensitivity number the harness reports is a function of the quantization
-error it simulates here, so a defect in this module silently invalidates the
-whole analysis. The module is therefore written to be checkable rather than
-merely correct:
+Every sensitivity number the harness reports is a function of the quantization error simulated
+here, so a defect in this module silently invalidates the whole analysis. The module is
+therefore written to be checkable rather than merely correct: each format's complete finite
+value set is *generated* from its (exponent bits, mantissa bits) pair and asserted against the
+declared table, and :func:`lut_digest` fingerprints the result into every manifest so two runs
+on different numerics cannot be compared by mistake. The FP8 rows are bit-exactly reproducible
+with ``torch.float8_e4m3fn`` and ``torch.float8_e5m2``, which anchors the shared rounding and
+block-scaling machinery against an independent implementation; the FP4/FP6 rows have no torch
+equivalent and inherit confidence from that anchored path.
 
-* Each format's complete finite value set is *generated* from its
-  (exponent bits, mantissa bits) pair and then asserted against the declared
-  ``max_normal`` / ``min_subnormal`` / value count, so the table and the
-  arithmetic cross-check each other.
-* :func:`lut_digest` fingerprints the generated tables. The digest goes into
-  every manifest: if it changes, previously emitted sensitivity numbers are no
-  longer comparable.
-* The FP8 rows are bit-exactly reproducible with ``torch.float8_e4m3fn`` and
-  ``torch.float8_e5m2``, which anchors the shared block-scaling and rounding
-  machinery against an independent implementation. The FP4/FP6 rows have no
-  torch equivalent and inherit confidence from that anchored path.
+Reference: OCP Microscaling Formats (MX) Specification v1.0. The block-scaling path follows the
+spec's companion reference implementation, ``microsoft/microxcaling``. Rounding is
+round-to-nearest-even, matching the ``round_method: "half_even"`` AMD-Quark uses for its
+published OCP MXFP4 checkpoints (``amd/Qwen3.5-397B-A17B-MoE-MXFP4`` model card).
 
-Reference: OCP Microscaling Formats (MX) Specification v1.0. The block-scaling path
-(shared exponent selection, saturating element quantization) follows the spec's companion
-reference implementation, ``microsoft/microxcaling``. Rounding is round-to-nearest-even,
-matching the ``round_method: "half_even"`` that AMD-Quark uses for its published OCP MXFP4
-checkpoints (see the ``amd/Qwen3.5-397B-A17B-MoE-MXFP4`` model card).
-
-One consequence of spec-faithful block scaling is worth stating up front, because it is
-counter-intuitive and it drives format selection: the shared exponent lands a block's
-largest magnitude in the element format's *top binade*, but every MX element format has
-``max_normal < 2 ** (emax + 1)``, so that largest element saturates whenever it falls in
-the gap. Reconstruction error is therefore governed by mantissa width and top-binade fill
-rather than by total element width -- MXFP6 E2M3 (3 mantissa bits, fill 0.9375) matches or
-beats MXFP8 E4M3 (3 mantissa bits, fill 0.875) on block-scaled weights.
+One consequence of spec-faithful block scaling drives format selection and is stated here
+because it is counter-intuitive: the shared exponent lands a block's largest magnitude in the
+element format's *top binade*, but every MX element format has ``max_normal < 2 ** (emax + 1)``,
+so that largest element saturates whenever it falls in the gap. Reconstruction error is governed
+by mantissa width and top-binade fill rather than total element width -- MXFP6 E2M3 (3 mantissa
+bits, fill 0.9375) matches or beats MXFP8 E4M3 (3 mantissa bits, fill 0.875).
 """
 
 import hashlib
@@ -84,13 +75,10 @@ class MXFormat:
 
     @property
     def emax(self) -> int:
-        """Unbiased exponent of ``max_normal``, i.e. the element-format headroom.
+        """Unbiased exponent of ``max_normal``, i.e. the offset applied in :func:`shared_exponent`.
 
-        The MX shared exponent is chosen so a block's largest magnitude lands in the
-        element format's top binade, so this is the offset applied in
-        :func:`shared_exponent`. The generated values match ``_get_format_params`` in the
-        OCP reference implementation (``microsoft/microxcaling``): e4m3=8, e5m2=15,
-        e3m2=4, e2m3=2, e2m1=2.
+        Matches ``_get_format_params`` in ``microsoft/microxcaling``: e4m3=8, e5m2=15, e3m2=4,
+        e2m3=2, e2m1=2.
         """
         return int(torch.tensor(self.max_normal).log2().floor().item())
 
@@ -187,16 +175,9 @@ def lut_digest() -> str:
 def quantize_elements(x: torch.Tensor, fmt: MXFormat) -> torch.Tensor:
     """Round ``x`` to the nearest value representable in ``fmt``'s element format.
 
-    Operates in the element domain: ``x`` is assumed already divided by its
-    block's shared scale. Ties round to the even encoding. Magnitudes above
-    ``max_normal`` saturate, because MX element formats carry no Inf.
-
-    Args:
-        x: Any shape. Computed in float32 regardless of input dtype.
-        fmt: Target element format.
-
-    Returns:
-        Tensor of the same shape and dtype as ``x``, holding representable values.
+    Operates in the element domain: ``x`` is assumed already divided by its block's shared
+    scale. Ties round to the even encoding. Magnitudes above ``max_normal`` saturate, because MX
+    element formats carry no Inf. Computed in float32, returned in ``x``'s dtype.
     """
     ladder = _LADDERS[fmt.name].to(device=x.device, dtype=torch.float32)
     work = x.to(torch.float32)
@@ -218,32 +199,19 @@ def quantize_elements(x: torch.Tensor, fmt: MXFormat) -> torch.Tensor:
 
 
 def shared_exponent(block_absmax: torch.Tensor, fmt: MXFormat) -> torch.Tensor:
-    """Per-block E8M0 shared exponent for the given block maxima.
+    """Per-block E8M0 shared exponent, one per entry of ``block_absmax``.
 
-    ``shared_exp = floor(log2(block_absmax)) - fmt.emax``, saturating to E8M0's
-    range, matching ``_quantize_mx`` in the OCP reference implementation
-    (``microsoft/microxcaling``). This lands the block max in the element format's top
-    binade ``[2 ** emax, 2 ** (emax + 1))`` -- deliberately *not* at or below
-    ``max_normal``, which sits below the top of that binade. A block max in the gap
-    clamps in :func:`quantize_elements`, which is spec behaviour: the reference
-    implementation quantizes elements with ``saturate_normals=True``. Shrinking the shared
-    exponent to avoid the clamp would forfeit an entire binade of precision for every
-    element in the block, which is far worse than clipping one of them.
+    ``shared_exp = floor(log2(block_absmax)) - fmt.emax``, saturating to E8M0's range, matching
+    ``_quantize_mx`` in ``microsoft/microxcaling``. This lands the block max in the top binade
+    ``[2 ** emax, 2 ** (emax + 1))`` -- deliberately *not* at or below ``max_normal`` -- so a
+    block max in the gap clamps in :func:`quantize_elements`. That is spec behaviour: the
+    reference implementation passes ``saturate_normals=True``. Shrinking the exponent to avoid
+    the clamp would forfeit a whole binade of precision for every element in the block, which is
+    far worse than clipping one of them.
 
-    The fraction of blocks affected is set by the top-binade fill
-    ``max_normal / 2 ** (emax + 1)``: 0.9375 for E2M3, 0.875 for E4M3/E5M2/E3M2, 0.75 for
-    E2M1. This is why E2M3 outperforms the wider E4M3 on block-scaled weights.
-
-    An all-zero block yields exponent 0, so its elements quantize to exact zero instead of
-    being divided by an epsilon -- an epsilon floor biases every zero block and can move a
-    borderline sensitivity score.
-
-    Args:
-        block_absmax: Non-negative maxima, one per block.
-        fmt: Target format, supplying ``emax``.
-
-    Returns:
-        Integer-valued float32 exponents, same shape as ``block_absmax``.
+    An all-zero block yields exponent 0, so its elements quantize to exact zero instead of being
+    divided by an epsilon; an epsilon floor biases every zero block and can move a borderline
+    sensitivity score.
     """
     absmax = block_absmax.to(torch.float32)
     # frexp is exact at powers of two, where floor(log2(.)) via log2 is not.
@@ -256,17 +224,10 @@ def shared_exponent(block_absmax: torch.Tensor, fmt: MXFormat) -> torch.Tensor:
 def quantize_blocks(x: torch.Tensor, fmt: MXFormat) -> torch.Tensor:
     """Simulate a full MX round trip along the last axis of ``x``.
 
-    Blocks of ``fmt.block_size`` share one E8M0 scale; each element is rounded to
-    the element format and scaled back. The last axis is zero-padded to a whole
-    number of blocks and the padding is dropped again, so a trailing partial
-    block is scaled by only its real elements.
-
-    Args:
-        x: Weight tensor, at least 1-D.
-        fmt: Target format.
-
-    Returns:
-        Fake-quantized tensor with the same shape and dtype as ``x``.
+    Blocks of ``fmt.block_size`` share one E8M0 scale; each element is rounded to the element
+    format and scaled back. The last axis is zero-padded to a whole number of blocks and the
+    padding dropped again, so a trailing partial block is scaled by only its real elements.
+    Shape and dtype are preserved.
     """
     if x.ndim == 0:
         raise ValueError("quantize_blocks expects at least a 1-D tensor")
