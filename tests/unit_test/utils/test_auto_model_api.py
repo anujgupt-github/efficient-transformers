@@ -20,9 +20,37 @@ Tests verify:
 All tests run on CPU only, using tiny in-memory models.
 """
 
+import warnings
+
 import pytest
 import torch
 from transformers import GPT2Config, GPT2LMHeadModel
+
+# ---------------------------------------------------------------------------
+# Tests: Python version support notices
+# ---------------------------------------------------------------------------
+
+
+class TestPythonVersionDeprecationNotice:
+    """Deprecated Python versions must emit a clear user-facing warning."""
+
+    def test_warns_for_python_38_and_39(self):
+        from QEfficient import _warn_if_deprecated_python
+
+        for version_info in ((3, 8, 20), (3, 9, 23)):
+            with pytest.warns(FutureWarning, match="Python 3.8 and 3.9 support is deprecated"):
+                _warn_if_deprecated_python(version_info)
+
+    def test_does_not_warn_for_python_310_or_newer(self):
+        from QEfficient import _warn_if_deprecated_python
+
+        with warnings.catch_warnings(record=True) as captured_warnings:
+            warnings.simplefilter("always")
+            _warn_if_deprecated_python((3, 10, 0))
+            _warn_if_deprecated_python((3, 12, 0))
+
+        assert captured_warnings == []
+
 
 # ---------------------------------------------------------------------------
 # Tiny model factories

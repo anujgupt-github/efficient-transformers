@@ -6,6 +6,7 @@
 # -----------------------------------------------------------------------------
 
 import os
+import sys
 
 # ----------------------------------------------------------------------------- #
 # For faster downloads via hf_transfer
@@ -70,6 +71,21 @@ except Exception:
 
 # custom warning for the better logging experience
 warnings.formatwarning = custom_format_warning
+
+
+_DEPRECATED_PYTHON_VERSION_WARNING = (
+    "Python 3.8 and 3.9 support is deprecated and will be removed in a future Efficient Transformers release. "
+    "Please upgrade to Python 3.10 or newer to receive dependency security updates."
+)
+
+
+def _warn_if_deprecated_python(version_info=sys.version_info):
+    major_version, minor_version = version_info[:2]
+    if (major_version, minor_version) in {(3, 8), (3, 9)}:
+        warnings.warn(_DEPRECATED_PYTHON_VERSION_WARNING, FutureWarning, stacklevel=2)
+
+
+_warn_if_deprecated_python()
 
 
 # Users can use QEfficient.export for exporting models to ONNX
