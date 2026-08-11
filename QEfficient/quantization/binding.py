@@ -36,6 +36,14 @@ Nodes are collected from ``graph.node`` **and** every ``model.functions`` body, 
 subfunction export -- the default going forward -- places decoder-layer nodes inside functions
 rather than the main graph. A binder that walked only ``graph.node`` would silently return an
 empty list for exactly the layers that matter.
+
+Weights are recognised as graph **initializers or graph inputs**, not initializers alone. Under
+weight-free export the exporter deletes each weight initializer and appends a graph input of the
+same name, leaving the compiler to fetch the bytes from the original checkpoint at compile time.
+The consuming node is unchanged, so the ``fqn -> node -> node.output[0]`` route still holds --
+but a binder that tested only ``graph.initializer`` would classify every weight operand as an
+activation and bind nothing at all. Treating both as "stored weight" makes one binder serve both
+export modes, and it is strictly more accurate about what a non-activation operand is.
 """
 
 from dataclasses import dataclass
@@ -134,32 +142,50 @@ def _owning_path(fqn: str) -> str:
 
 
 def live_fqns(model: ModelProto, parameter_fqns: Iterable[str]) -> List[str]:
-    """Which of ``parameter_fqns`` the exported graph actually contains.
+    """Which of ``parameter_fqns`` the exported graph consumes as a **matmul** weight.
 
     Feeds :func:`~QEfficient.quantization.candidates.enumerate_candidates`'s ``live_fqns``, whose
     purpose is to drop the derived projections ``__qeff_init__`` registers beside the checkpoint
     parameters they replace. Liveness is read from the artifact rather than inferred from storage
     identity, because some wrappers register views and others ``.clone()`` copies.
 
-    A parameter is live if its FQN survived as an initializer name, or if some node's name path
-    matches its owning module. An uncalled module contributes neither.
+    A parameter is live if its FQN survived as an initializer that a matmul-family node consumes, or
+    if some matmul node's name path matches its owning module. Both conditions require a matmul:
+    plenty of 2-D parameters reach the graph through other ops -- an embedding table feeds ``Gather``
+    and the rope caches feed ``Slice`` -- and those have no matmul to demote, so a
+    ``node_precision_info`` entry naming them would be meaningless. An uncalled module contributes
+    neither condition.
     """
-    initializers = {tensor.name for tensor in model.graph.initializer}
-    for function in model.functions:
-        initializers.update(tensor.name for tensor in getattr(function, "initializer", ()))
+    parameter_fqns = list(parameter_fqns)
+    initializers = _stored_weight_names(model, parameter_fqns)
+    matmul_weights = set(_index_by_initializer(model, initializers))
 
     node_paths = {
         path for node, _ in _iter_nodes(model) if node.op_type in MATMUL_OPS and (path := _node_path(node)) is not None
     }
 
-    return [fqn for fqn in parameter_fqns if fqn in initializers or _owning_path(fqn) in node_paths]
+    return [fqn for fqn in parameter_fqns if fqn in matmul_weights or _owning_path(fqn) in node_paths]
 
 
-def _initializer_names(model: ModelProto) -> set:
-    """Every initializer name, main graph and function bodies."""
+def _stored_weight_names(model: ModelProto, fqns: Iterable[str] = ()) -> set:
+    """Every name that denotes a **stored weight**: initializers, plus graph inputs that are weights.
+
+    Initializers always qualify. Graph and function inputs qualify only when the name is one of
+    ``fqns`` -- the parameter names the caller is asking about. That restriction is what makes this
+    safe: weight-free export promotes a weight initializer to a graph input carrying the *same
+    torch FQN*, so a promoted weight is recognised, while ``Q @ K^T`` inside attention -- where
+    operand 1 is a genuine activation arriving as a formal function input -- is not mistaken for a
+    weight and stays unbound, exactly as it does under the initializer-only rule.
+    """
     names = {tensor.name for tensor in model.graph.initializer}
     for function in model.functions:
         names.update(tensor.name for tensor in getattr(function, "initializer", ()))
+
+    requested = set(fqns)
+    if requested:
+        names.update(value.name for value in model.graph.input if value.name in requested)
+        for function in model.functions:
+            names.update(name for name in function.input if name in requested)
     return names
 
 
@@ -235,7 +261,7 @@ def bind(model: ModelProto, fqns: Sequence[str]) -> Dict[str, NodeBinding]:
             produces an NPI file that demotes fewer nodes than the analysis called for, which is
             the failure mode where the harness appears to work and changes nothing.
     """
-    initializers = _initializer_names(model)
+    initializers = _stored_weight_names(model, fqns)
     by_initializer = _index_by_initializer(model, initializers)
     by_path = _index_by_path(model, initializers)
 

@@ -33,10 +33,21 @@ properties asserted here are the ones a wrong exclude list would violate:
 All tests run on CPU in seconds with no model downloads.
 """
 
+import copy
+import io
+
+import onnx
 import pytest
 import torch
+from onnx import helper
 from torch import nn
 
+from QEfficient.quantization.binding import (
+    MATMUL_OPS,
+    bind,
+    live_fqns,
+    output_names,
+)
 from QEfficient.quantization.candidates import (
     WeightCandidate,
     enumerate_candidates,
@@ -907,3 +918,257 @@ def test_unscorable_ranks_are_rejected(shape):
     is refused rather than guessed at."""
     with pytest.raises(ValueError, match="not scorable"):
         WeightCandidate("x", torch.randn(*shape), contract_dim=0, group_axis=None)
+
+
+# --------------------------------------------------------------------------------------
+# ONNX binding: parameter FQN -> the graph value name node_precision_info must hold
+# --------------------------------------------------------------------------------------
+
+
+class _Attention(nn.Module):
+    """Bias-free ``Linear`` (exports as ``MatMul``) and bias-carrying (exports as ``Gemm``)."""
+
+    def __init__(self):
+        super().__init__()
+        self.q_proj = nn.Linear(HIDDEN, HIDDEN, bias=False)
+        self.o_proj = nn.Linear(HIDDEN, HIDDEN, bias=True)
+
+    def forward(self, x):
+        hidden = self.o_proj(self.q_proj(x))
+        # Attention-style matmul: both operands are activations, so there is no weight to demote.
+        return hidden, hidden @ hidden.transpose(-1, -2)
+
+
+class _ExpertStack(nn.Module):
+    """A 3-D expert stack consumed by ``torch.bmm``, the layout the MoE wrappers produce."""
+
+    def __init__(self):
+        super().__init__()
+        self.gate_proj = nn.Parameter(torch.randn(EXPERTS, HIDDEN, INTERMEDIATE))
+
+    def forward(self, hidden):
+        return torch.bmm(hidden.unsqueeze(0).expand(EXPERTS, -1, -1), self.gate_proj)
+
+
+class _Moe(nn.Module):
+    """Bare-parameter router through ``F.linear``, plus an expert stack in its own submodule.
+
+    That split is the QEff MoE convention (see ``_MoeBlock``): the router is a bare parameter on
+    the block, the experts are a nested module. It also keeps each matmul weight under a distinct
+    module path, which is what the path fallback needs to name a node unambiguously.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.router_weight = nn.Parameter(torch.randn(EXPERTS, HIDDEN))
+        self.experts = _ExpertStack()
+
+    def forward(self, hidden):
+        logits = nn.functional.linear(hidden, self.router_weight)
+        return logits.sum(-1) + self.experts(hidden).sum(0).sum(-1)
+
+
+class _AllFourShapes(nn.Module):
+    """Every weight shape that occurs in the target models, each under its own module path.
+
+    ``q_proj`` (bias-free ``Linear``), ``o_proj`` (bias-carrying ``Linear`` -> ``Gemm``),
+    ``router_weight`` (bare parameter through ``F.linear``) and ``experts`` (3-D ``bmm`` stack)
+    are the four shapes the exporter names four different ways. The module nesting matters and is
+    not decoration: the path fallback identifies a node by its owning module, so two matmul
+    weights sharing one path are genuinely ambiguous -- which is what
+    ``test_two_weights_under_one_module_path_are_reported_ambiguous`` pins down.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.self_attn = _Attention()
+        self.mlp = _Moe()
+
+    def forward(self, x):
+        hidden, attention = self.self_attn(x)
+        return self.mlp(hidden) + attention.sum(-1)
+
+
+def _export_graph(model, example):
+    """Export to a ``ModelProto`` in memory, with no weight bytes read back."""
+    buffer = io.BytesIO()
+    torch.onnx.export(model, (example,), buffer, opset_version=17)
+    return onnx.load_from_string(buffer.getvalue())
+
+
+def _promote_weights_to_inputs(model, parameter_fqns):
+    """Rewrite a graph the way weight-free export does: initializer -> same-named graph input.
+
+    Mirrors ``promote_initializers_and_build_spec`` on the dynamo weight-free path, which deletes
+    each weight initializer and appends a graph input carrying the identical torch FQN so the
+    compiler can fetch the bytes from the checkpoint. Reproduced here rather than imported
+    because that path requires a real checkpoint on disk; the graph rewrite is the only part
+    binding has to survive.
+    """
+    promoted = copy.deepcopy(model)
+    kept = []
+    for initializer in promoted.graph.initializer:
+        if initializer.name in parameter_fqns:
+            promoted.graph.input.append(
+                helper.make_tensor_value_info(initializer.name, initializer.data_type, list(initializer.dims))
+            )
+        else:
+            kept.append(initializer)
+    del promoted.graph.initializer[:]
+    promoted.graph.initializer.extend(kept)
+    return promoted
+
+
+def test_every_exported_weight_shape_binds_to_its_node_output():
+    """The four shapes are named four different ways by the exporter, and all four must bind.
+
+    Asserted against ``node.output[0]`` read straight off the graph rather than against literal
+    strings, because the point being defended is that the binder agrees with the graph -- not
+    that a particular exporter version emits a particular name.
+    """
+    model = _AllFourShapes().eval()
+    graph = _export_graph(model, torch.randn(EXPERTS, HIDDEN))
+    parameters = {fqn: p for fqn, p in model.named_parameters() if p.ndim in (2, 3)}
+
+    names = output_names(bind(graph, live_fqns(graph, parameters)))
+
+    assert set(names) == set(parameters), "a weight shape the exporter renames went unbound"
+    valid_outputs = {output for node in graph.graph.node for output in node.output}
+    for fqn, value_name in names.items():
+        assert value_name in valid_outputs, f"{fqn} bound to {value_name}, which is no node's output"
+
+
+def test_binding_survives_weight_free_export_promotion():
+    """Weight-free export deletes weight initializers and appends graph inputs of the same name.
+
+    Under an initializer-only rule every weight operand then looks like an activation and the
+    whole demotion list comes back empty -- the failure mode where the harness appears to work
+    and changes nothing. The bindings must be identical to the ordinary-export ones, since the
+    consuming nodes are untouched by promotion.
+    """
+    model = _AllFourShapes().eval()
+    graph = _export_graph(model, torch.randn(EXPERTS, HIDDEN))
+    parameters = {fqn: p for fqn, p in model.named_parameters() if p.ndim in (2, 3)}
+    baseline = output_names(bind(graph, live_fqns(graph, parameters)))
+
+    promoted = _promote_weights_to_inputs(graph, set(parameters))
+    assert len(promoted.graph.input) > len(graph.graph.input), "fixture promoted nothing"
+
+    assert output_names(bind(promoted, live_fqns(promoted, parameters))) == baseline
+
+
+def test_an_activation_operand_is_never_bound_as_a_weight():
+    """``Q @ K^T`` has no stored operand, so it has no weight to demote.
+
+    Under weight-free export the weight set is widened to include graph inputs, and this is the
+    case that widening must not swallow: an activation reaching a matmul as a formal input. The
+    node is identified by module path rather than by re-deriving "is stored", because whether an
+    operand is stored is precisely what differs between the two export modes under test.
+    """
+    model = _AllFourShapes().eval()
+    graph = _export_graph(model, torch.randn(EXPERTS, HIDDEN))
+    parameters = {fqn: p for fqn, p in model.named_parameters() if p.ndim in (2, 3)}
+
+    # The only matmul directly on _Attention is `hidden @ hidden.transpose(-1, -2)`; every weight
+    # matmul there sits one level deeper, under q_proj/o_proj.
+    activation_only = {
+        node.output[0]
+        for node in graph.graph.node
+        if node.op_type == "MatMul" and node.name.rsplit("/", 1)[0] == "/self_attn"
+    }
+    assert activation_only, "fixture no longer contains an activation-only matmul"
+
+    for candidate_graph in (graph, _promote_weights_to_inputs(graph, set(parameters))):
+        bound = set(output_names(bind(candidate_graph, live_fqns(candidate_graph, parameters))).values())
+        assert not (bound & activation_only)
+
+
+def test_parameters_with_no_matmul_are_not_reported_live():
+    """An embedding feeds ``Gather`` and a rope cache feeds ``Slice``; neither has a matmul.
+
+    ``node_precision_info`` names the output of a demoted matmul, so a 2-D parameter that never
+    reaches one has no entry to emit. Reporting it live makes ``bind`` raise on a tensor the run
+    was never able to act on.
+    """
+
+    class _NoMatmul(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.embed_tokens = nn.Embedding(EXPERTS, HIDDEN)
+            self.register_buffer("cos_cached", torch.randn(EXPERTS, HIDDEN))
+            self.q_proj = nn.Linear(HIDDEN, HIDDEN, bias=False)
+
+        def forward(self, ids):
+            hidden = self.embed_tokens(ids) + self.cos_cached[:, :HIDDEN]
+            return self.q_proj(hidden)
+
+    model = _NoMatmul().eval()
+    graph = _export_graph(model, torch.zeros(EXPERTS, dtype=torch.long))
+    parameters = {fqn: p for fqn, p in model.named_parameters() if p.ndim in (2, 3)}
+    assert "embed_tokens.weight" in parameters, "fixture no longer holds a matmul-free 2-D parameter"
+
+    live = live_fqns(graph, parameters)
+
+    assert "embed_tokens.weight" not in live
+    assert "q_proj.weight" in live
+    bind(graph, live)  # must not raise
+
+
+def test_nodes_inside_a_function_body_are_reachable():
+    """Subfunction export puts decoder-layer nodes in ``model.functions``, not ``graph.node``.
+
+    That is the default going forward, and a binder walking only the main graph returns an empty
+    list for exactly the layers a sensitivity run is about.
+    """
+    model = _AllFourShapes().eval()
+    graph = _export_graph(model, torch.randn(EXPERTS, HIDDEN))
+    parameters = {fqn: p for fqn, p in model.named_parameters() if p.ndim in (2, 3)}
+    baseline = output_names(bind(graph, live_fqns(graph, parameters)))
+
+    # Move every matmul-family node out of the main graph into a function body, which is the
+    # structural difference subfunction export makes.
+    relocated = copy.deepcopy(graph)
+    moved = [node for node in relocated.graph.node if node.op_type in MATMUL_OPS]
+    assert moved, "fixture no longer contains matmul nodes to relocate"
+    kept = [node for node in relocated.graph.node if node.op_type not in MATMUL_OPS]
+    del relocated.graph.node[:]
+    relocated.graph.node.extend(kept)
+    function = relocated.functions.add()
+    function.name = "decoder_layer"
+    function.node.extend(moved)
+
+    assert output_names(bind(relocated, live_fqns(relocated, parameters))) == baseline
+
+
+def test_an_unbindable_fqn_raises_rather_than_shortening_the_list():
+    """A silently dropped FQN emits a YAML demoting fewer nodes than the analysis called for."""
+    model = _AllFourShapes().eval()
+    graph = _export_graph(model, torch.randn(EXPERTS, HIDDEN))
+
+    with pytest.raises(ValueError, match="could not bind"):
+        bind(graph, ["nowhere.in.the.graph.weight"])
+
+
+def test_two_weights_under_one_module_path_are_reported_ambiguous():
+    """When the initializer name is gone, the path fallback identifies a node by owning module.
+
+    Two matmul weights held directly on the same module are then indistinguishable, and the
+    binder says so instead of picking one. Guessing here would write a correct-looking YAML that
+    demotes the wrong node -- undetectable downstream, since both names are valid graph values.
+    """
+
+    class _TwoBareWeightsOnOneModule(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.first = nn.Parameter(torch.randn(EXPERTS, HIDDEN))
+            self.second = nn.Parameter(torch.randn(EXPERTS, HIDDEN))
+
+        def forward(self, hidden):
+            return nn.functional.linear(hidden, self.first) + nn.functional.linear(hidden, self.second)
+
+    model = _TwoBareWeightsOnOneModule().eval()
+    graph = _export_graph(model, torch.randn(EXPERTS, HIDDEN))
+    parameters = {fqn: p for fqn, p in model.named_parameters() if p.ndim in (2, 3)}
+
+    with pytest.raises(ValueError, match="matched more than one node"):
+        bind(graph, live_fqns(graph, parameters))
