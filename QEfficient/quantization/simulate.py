@@ -53,8 +53,14 @@ _CONFIG_KEYS = frozenset(
         "worst_block_tau",
         "outlier_veto_ratio",
         "hessian_budget_bytes",
+        "calibration_prompts",
+        "calibration_seq_len",
     }
 )
+
+# Calibration prompt length. Long enough that a decoder layer sees a non-degenerate activation
+# covariance (the Hessian is rank-limited by token count), short enough to run on CPU.
+DEFAULT_CALIBRATION_SEQ_LEN = 32
 
 
 @dataclass(frozen=True)
@@ -62,6 +68,8 @@ class SimulateNumericsConfig:
     """Parsed ``qaic_config["simulate_numerics"]``."""
 
     policy: PrecisionPolicy
+    calibration_prompts: Optional[Tuple[str, ...]] = None
+    calibration_seq_len: int = DEFAULT_CALIBRATION_SEQ_LEN
 
     @classmethod
     def from_qaic_config(cls, config: Any) -> "SimulateNumericsConfig":
@@ -97,8 +105,39 @@ class SimulateNumericsConfig:
                 fallback=config["fallback"],
                 fp8_block_shape=config.get("fp8_block_shape"),
                 **thresholds,
-            )
+            ),
+            calibration_prompts=_parse_calibration_prompts(config.get("calibration_prompts")),
+            calibration_seq_len=int(config.get("calibration_seq_len", DEFAULT_CALIBRATION_SEQ_LEN)),
         )
+
+
+def _parse_calibration_prompts(prompts: Any) -> Optional[Tuple[str, ...]]:
+    """Normalize ``calibration_prompts`` to a tuple, accepting a path to a prompts file.
+
+    Absent, the run is still complete on the weight-only reconstruction gate; given, it enables the
+    outlier veto and the measured Hessian score. Kept a tuple because the config is frozen and
+    hashable.
+    """
+    if prompts is None:
+        return None
+    if isinstance(prompts, str):
+        path = Path(prompts)
+        if not path.is_file():
+            raise ValueError(
+                f"calibration_prompts={prompts!r} is neither a readable file nor a list of prompts. "
+                "Pass a path to a newline-separated prompts file, or a list of strings."
+            )
+        lines = tuple(line.strip() for line in path.read_text().splitlines() if line.strip())
+        if not lines:
+            raise ValueError(f"calibration_prompts file {prompts} contains no non-empty lines.")
+        return lines
+    if isinstance(prompts, (list, tuple)) and all(isinstance(prompt, str) for prompt in prompts):
+        if not prompts:
+            raise ValueError("calibration_prompts is empty; omit the key to score without calibration.")
+        return tuple(prompts)
+    raise ValueError(
+        f"calibration_prompts must be a list of strings or a path to a prompts file, got {type(prompts).__name__}"
+    )
 
 
 def score_candidate(

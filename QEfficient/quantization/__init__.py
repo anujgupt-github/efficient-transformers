@@ -91,6 +91,7 @@ from QEfficient.quantization.reconstruction import (  # noqa: F401
     reconstruction_report,
 )
 from QEfficient.quantization.simulate import (  # noqa: F401
+    DEFAULT_CALIBRATION_SEQ_LEN,
     SimulateNumericsConfig,
     calibrate,
     score_candidate,
@@ -98,6 +99,7 @@ from QEfficient.quantization.simulate import (  # noqa: F401
 )
 
 __all__ = [
+    "DEFAULT_CALIBRATION_SEQ_LEN",
     "DEFAULT_RECONSTRUCTION_TAU",
     "DEFAULT_WORST_BLOCK_TAU",
     "FORMATS",

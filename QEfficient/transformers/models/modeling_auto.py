@@ -76,9 +76,11 @@ from QEfficient.utils import (
     apply_kv_cache_prefix,
     constants,
     get_padding_shape_from_config,
+    load_hf_tokenizer,
     validate_kv_cache_prefix,
 )
 from QEfficient.utils.check_ccl_specializations import process_ccl_specializations
+from QEfficient.utils.generate_inputs import InputHandler
 from QEfficient.utils.logging_utils import logger
 from QEfficient.utils.sampler_utils import get_sampling_inputs_and_outputs
 
@@ -3440,6 +3442,13 @@ class QEFFAutoModelForCausalLM(QEFFBaseModel):
             - **include_guided_decoding** (bool): If True, enables guided token-level filtering
               during decoding. Only works when include_sampler=True.
             - **num_kv_blocks** (int): Number of K/V blocks for BlockedKV attention implementation.
+            - **simulate_numerics** (dict): Enables mixed-precision sensitivity analysis. Requires
+              **precision** (the low-precision matmul target, e.g. ``"mxfp6_e2m3"`` or
+              ``"fp8_e4m3_channel"``) and **fallback** (``"float16"`` or ``"bfloat16"``, what a
+              demoted matmul keeps running in). ``compile()`` then scores every matmul weight and
+              passes a generated ``node_precision_info`` YAML to the compiler. Optional
+              **calibration_prompts** (a list of strings or a path to a prompts file) adds the
+              activation-outlier veto; without it, scoring uses the weight-only reconstruction test.
         **kwargs :
             Additional keyword arguments passed to the base class constructor.
 
@@ -3623,6 +3632,73 @@ class QEFFAutoModelForCausalLM(QEFFBaseModel):
             The configuration dictionary of the underlying HuggingFace model.
         """
         return self.model.config.__dict__
+
+    def _simulate_numerics_batches(self):
+        """Build the calibration stream for ``simulate_numerics``, or ``None`` to skip calibration.
+
+        Calibration is what adds the activation-outlier veto -- the one mechanism a weight statistic
+        provably cannot see, and the one that discriminates by bit width. It needs prompts, so it
+        runs only when the user supplied ``calibration_prompts``; without them the weight-only
+        reconstruction gate still produces a complete verdict.
+
+        Batches are built through the same :class:`InputHandler` the PyTorch reference runner uses,
+        so the shapes and the KV-cache object match a real prefill rather than an invented one.
+        """
+        config = getattr(self, "_simulate_numerics_config", None)
+        if config is None or config.calibration_prompts is None:
+            return None
+
+        model_id = getattr(self.model, "pretrained_path", None)
+        if model_id is None:
+            raise ValueError(
+                "simulate_numerics calibration needs a tokenizer, which requires the model to be "
+                "built via QEFFAutoModelForCausalLM.from_pretrained(...). Either use from_pretrained "
+                "or drop 'calibration_prompts' to score on the weight-only reconstruction gate."
+            )
+
+        seq_len = config.calibration_seq_len
+        tokenizer = load_hf_tokenizer(pretrained_model_name_or_path=model_id)
+        batches = []
+        for prompt in config.calibration_prompts:
+            handler = InputHandler(
+                batch_size=1,
+                tokenizer=tokenizer,
+                config=self.model.config,
+                prompt=[prompt],
+                prompt_len=seq_len,
+                ctx_len=seq_len,
+                full_batch_size=None,
+                dtype=self.model.config.torch_dtype,
+            )
+            inputs = handler.prepare_pytorch_inputs()
+            if "past_key_values" in inputs:
+                inputs["past_key_values"] = self._as_calibration_cache(inputs["past_key_values"])
+            batches.append(dict(inputs))
+        return batches
+
+    def _as_calibration_cache(self, past_key_values):
+        """Wrap a legacy KV tuple in whatever cache object this model family's forward expects.
+
+        Mirrors ``ApiRunner.run_kv_model_on_pytorch``: gpt_oss consumes the legacy tuple directly and
+        gemma3 needs an upstream ``DynamicCache``, so a single choice would break one family or the
+        other. Reproduced here rather than imported because ``run_utils`` pulls in onnxruntime and the
+        text-generation stack, which calibration does not need.
+        """
+        from transformers.cache_utils import DynamicCache
+
+        from QEfficient.transformers.cache_utils import QEffDynamicCache
+
+        if not isinstance(past_key_values, (list, tuple)) or not past_key_values:
+            return past_key_values
+        if not isinstance(past_key_values[0], (list, tuple)) or len(past_key_values[0]) != 2:
+            return past_key_values
+
+        model_type = str(getattr(self.model.config, "model_type", ""))
+        if model_type.startswith("gpt_oss"):
+            return past_key_values
+        if model_type.startswith("gemma3"):
+            return DynamicCache(past_key_values)
+        return QEffDynamicCache.from_legacy_cache(past_key_values)
 
     def get_seq_len_and_handle_specialized_prefill_model(
         self,

@@ -179,8 +179,101 @@ class QEFFBaseModel(ABC):
         else:
             logger.info(f"Pytorch transforms applied to model: {self.model_name}")
 
+        # Arm simulate_numerics here, after the transform loop: candidate weights are enumerated
+        # from the QEff module tree, so a config parsed before the transforms would name tensors
+        # that no longer exist. Weights are still live -- _offload_model_weights runs later, during
+        # export -- which is what scoring needs.
+        self._arm_simulate_numerics(kwargs.get("qaic_config"))
+
         if self.config.torch_dtype == torch.bfloat16:
             logger.warning("BFloat16 dtype is not yet supported; converting to float16 precision!")
+
+    def _arm_simulate_numerics(self, qaic_config: Optional[dict]) -> None:
+        """Parse ``qaic_config["simulate_numerics"]`` so a bad config fails at load, not at compile.
+
+        Absent, this is a no-op -- it is on the construction path of every model. Parsing eagerly is
+        the point: an unknown precision name or a typo'd threshold should be reported while the user
+        is still looking at their ``from_pretrained`` call, not after an export has run.
+        """
+        self._simulate_numerics_config = None
+        if not qaic_config or "simulate_numerics" not in qaic_config:
+            return
+
+        # Imported here rather than at module scope: the quantization package pulls in the format
+        # tables and accumulators, which no model needs unless simulate_numerics is asked for.
+        from QEfficient.quantization import SimulateNumericsConfig
+
+        self._simulate_numerics_config = SimulateNumericsConfig.from_qaic_config(qaic_config["simulate_numerics"])
+        logger.info(
+            "simulate_numerics armed: precision=%s fallback=%s. A node_precision_info YAML will be "
+            "generated during compile() and passed to the compiler.",
+            self._simulate_numerics_config.policy.precision_label,
+            self._simulate_numerics_config.policy.fallback.value,
+        )
+
+    def _resolve_simulate_numerics_npi(
+        self,
+        onnx_path: Union[str, Path],
+        compiler_options: Dict[str, Any],
+        offload_pt_weights: Optional[bool],
+    ) -> None:
+        """Score the model and set ``compiler_options["node_precision_info"]`` in place.
+
+        Called from ``_compile`` after the ONNX path is known, because binding reads node names from
+        the exported graph. No-op unless ``simulate_numerics`` was armed in ``from_pretrained``.
+
+        Raises:
+            ValueError: if the caller also passed an explicit ``node_precision_info``, or if weights
+                were offloaded -- both are cases where silently picking one behaviour would hide a
+                real conflict.
+        """
+        config = getattr(self, "_simulate_numerics_config", None)
+        if config is None:
+            return
+
+        if compiler_options.get("node_precision_info") is not None:
+            raise ValueError(
+                "Both simulate_numerics (via qaic_config) and an explicit node_precision_info were "
+                f"given ({compiler_options['node_precision_info']!r}). Pass only one: drop "
+                "simulate_numerics to use your own file, or drop node_precision_info to use the "
+                "generated one."
+            )
+
+        if self._is_weights_offloaded or any(parameter.is_meta for parameter in self.model.parameters()):
+            raise ValueError(
+                "simulate_numerics scores live weight values, but this model's weights are on the "
+                "meta device. Pass offload_pt_weights=False to compile() so the weights survive "
+                "export."
+            )
+
+        from QEfficient.quantization import simulate
+
+        npi_path, manifest_path = simulate(
+            model=self.model,
+            onnx_path=onnx_path,
+            config=config,
+            batches=self._simulate_numerics_batches(),
+        )
+        compiler_options["node_precision_info"] = npi_path
+        logger.info("simulate_numerics manifest (evidence behind every verdict): %s", manifest_path)
+
+        # Disarm before the deferred offload, or the guard in _offload_model_weights would block the
+        # very offload it deferred. Scoring is done, so the weights have served their purpose; a
+        # later compile in the same process re-scores against its own graph rather than reusing this
+        # list, which is why the config is not carried forward.
+        self._simulate_numerics_config = None
+        if offload_pt_weights:
+            self._offload_model_weights(True)
+
+    def _simulate_numerics_batches(self) -> Optional[Any]:
+        """The calibration stream, or ``None`` to score on the reconstruction gate alone.
+
+        The base class has no way to build model inputs, so it returns ``None``: the weight-only
+        reconstruction test is complete without activations, which is what makes the harness usable
+        the moment a bad run is observed. Subclasses that can build a real forward pass override
+        this to add the outlier veto and the measured Hessian score.
+        """
+        return None
 
     def _normalize_torch_dtype(self):
         """
@@ -219,6 +312,16 @@ class QEFFBaseModel(ABC):
 
     def _offload_model_weights(self, offload_pt_weights: bool) -> bool:
         """Clear PyTorch model weights to reduce memory usage after ONNX export."""
+        # simulate_numerics scores weight values against the exported graph, so the weights must
+        # outlive export. Deferred here rather than at each call site so every export path -- direct
+        # export(), compile(), layerwise -- is covered by one rule; _resolve_simulate_numerics_npi
+        # performs the offload once scoring is done.
+        if offload_pt_weights and getattr(self, "_simulate_numerics_config", None) is not None:
+            logger.info(
+                "Deferring PyTorch weight offload: simulate_numerics needs live weights to score "
+                "against the exported graph. Weights are offloaded after scoring, during compile()."
+            )
+            return False
         if offload_pt_weights and not self._is_weights_offloaded:
             try:
                 # Clear plain tensor attrs (not registered as params/buffers)
@@ -1016,6 +1119,13 @@ class QEFFBaseModel(ABC):
         mdp_strategy = MdpStrategy(compiler_options.pop("mdp_strategy", MdpStrategy.ONNX))
         mdp_compiler_dump_path = compiler_options.pop("mdp_compiler_dump_path", None)
 
+        # simulate_numerics scores live weights against the exported graph, so _offload_model_weights
+        # defers the offload while it is armed. Remember whether the caller wanted one, and honour it
+        # after scoring.
+        deferred_weight_offload = (
+            bool(offload_pt_weights) and getattr(self, "_simulate_numerics_config", None) is not None
+        )
+
         if onnx_path is None:
             # If weights were offloaded after export, compiling must use the existing
             # ONNX because re-exporting is no longer possible. Otherwise export for
@@ -1050,6 +1160,11 @@ class QEFFBaseModel(ABC):
         qpc_path = compile_dir / "qpc"
         if not onnx_path.is_file():
             raise FileNotFoundError(f"ONNX file not found at: {onnx_path}")
+
+        # Score the model and generate node_precision_info before the command is assembled, so the
+        # generated path flows through the same compiler_options loop a hand-written one would, and
+        # lands in compile_hash_params -- two precisions must not share a QPC directory.
+        self._resolve_simulate_numerics_npi(onnx_path, compiler_options, deferred_weight_offload)
 
         if enable_qnn:
             if compiler_options:
