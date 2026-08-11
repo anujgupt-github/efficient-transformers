@@ -54,6 +54,7 @@ from QEfficient.quantization.candidates import (
     resolve_contract_dim,
 )
 from QEfficient.quantization.formats import get_format, quantize_blocks
+from QEfficient.quantization.fp8 import FP8Granularity, FP8Spec
 from QEfficient.quantization.hessian import (
     DEFAULT_RIDGE,
     MIN_BLOCK_SIZE,
@@ -68,7 +69,20 @@ from QEfficient.quantization.hessian import (
 from QEfficient.quantization.outlier import (
     DEFAULT_OUTLIER_VETO_RATIO,
     OutlierAccumulator,
+    OutlierStats,
     outlier_ratio,
+)
+from QEfficient.quantization.policy import (
+    DEFAULT_HESSIAN_BUDGET_BYTES,
+    Fallback,
+    PrecisionPolicy,
+    decide,
+)
+from QEfficient.quantization.reconstruction import (
+    DEFAULT_NOISE_RATIO_TAU,
+    DEFAULT_RECONSTRUCTION_TAU,
+    ReconstructionReport,
+    reconstruction_report,
 )
 
 BYTES_PER_FP32 = 4
@@ -1172,3 +1186,165 @@ def test_two_weights_under_one_module_path_are_reported_ambiguous():
 
     with pytest.raises(ValueError, match="matched more than one node"):
         bind(graph, live_fqns(graph, parameters))
+
+
+# --------------------------------------------------------------------------------------
+# Reconstruction gate: noise-normalized error, and why an absolute tau does not transfer
+# --------------------------------------------------------------------------------------
+#
+# The property under test: a block-scaled format has an almost fixed *absolute* relative
+# error on unstructured data, so the informative number is how far below that floor a
+# tensor falls (``noise_ratio``), not the absolute error itself. Measured on the published
+# zai-org/GLM-5.2-FP8 checkpoint, the ratio separates the authors' own excluded tensors
+# from the converted ones under one threshold in two different numerics where the absolute
+# error does not (see QEfficient.quantization.reconstruction for the full figures); these
+# tests pin the mechanism on synthetic tensors so the property does not require a download.
+
+MXFP6 = get_format("mxfp6_e2m3")
+
+
+def test_gaussian_weight_has_noise_ratio_near_one():
+    """Unstructured data is the reference point the ratio is defined against: a format finds
+    no structure to exploit in noise, so a gaussian tensor's own round trip should score
+    almost exactly at the noise floor computed for its own shape."""
+    weight = torch.randn(64, 128, generator=_generator())
+    report = reconstruction_report(weight, MXFP6)
+    assert 0.95 <= report.noise_ratio <= 1.05
+
+
+def test_smooth_weight_has_noise_ratio_well_below_one():
+    """Block-scale error is driven by *intra-block dynamic range*, not matrix rank -- a
+    low-rank matrix does not reliably compress under a per-row block scale. A tensor with a
+    smooth, low-dynamic-range profile within each block does: it must score clearly under
+    the noise floor, which is the separation the whole normalization exists to make
+    visible."""
+    weight = torch.ones(64, 128) * torch.linspace(1.0, 2.0, 128)
+    report = reconstruction_report(weight, MXFP6)
+    assert report.noise_ratio < 0.9
+
+
+@pytest.mark.parametrize("rows", [8, 64, 1024])
+def test_noise_ratio_is_stable_across_reference_row_counts(rows):
+    """The gaussian reference is capped to a fixed row count for memory (a full-height probe
+    on a real lm_head OOM-killed earlier measurement passes). A gaussian tensor scored at any
+    of these heights must still land near 1.0, or the cap would be biasing the floor it is
+    supposed to approximate."""
+    weight = torch.randn(rows, 128, generator=_generator())
+    report = reconstruction_report(weight, MXFP6)
+    assert 0.9 <= report.noise_ratio <= 1.1
+
+
+def test_fp8_block2d_reference_respects_the_tile_height():
+    """A block2d FP8 reference shorter than one scale tile would be padded and scored from a
+    partial tile, which biases the floor low. The reference must therefore never cap below
+    the tile height even when the general row cap is smaller."""
+    spec = FP8Spec(FP8Granularity.BLOCK2D, block_shape=(128, 128))
+    weight = torch.randn(200, 256, generator=_generator())
+    report = reconstruction_report(weight, spec)
+    assert 0.9 <= report.noise_ratio <= 1.1
+
+
+def test_all_zero_weight_raises_rather_than_reporting_a_perfect_score():
+    """0/0 must not read as 'reconstructs perfectly' -- the same rule ``relative_error``
+    already followed, extended to the ratio built on top of it."""
+    with pytest.raises(ValueError, match="all zeros"):
+        reconstruction_report(torch.zeros(8, 32), MXFP6)
+
+
+# --------------------------------------------------------------------------------------
+# Precision policy: turning reconstruction evidence into a demote/convert verdict
+# --------------------------------------------------------------------------------------
+
+
+def _report(relative_error=0.01, noise_ratio=0.5, worst_block_error=0.01, **overrides):
+    """A synthetic report so ``decide``'s gate ordering is tested in isolation from the
+    quantizers -- each test moves exactly one field away from a passing baseline."""
+    fields = dict(
+        relative_error=relative_error,
+        noise_ratio=noise_ratio,
+        worst_block_error=worst_block_error,
+        p999_block_error=worst_block_error,
+        collapsed_fraction=0.0,
+        max_abs_error=relative_error,
+        num_elements=1024,
+    )
+    fields.update(overrides)
+    return ReconstructionReport(**fields)
+
+
+def _policy(**thresholds):
+    return PrecisionPolicy.build("mxfp6_e2m3", Fallback.FLOAT16, **thresholds)
+
+
+def test_decide_converts_when_every_gate_passes():
+    decision = decide("layer.weight", _policy(), report=_report())
+    assert decision.keep_in_fallback is False
+    assert decision.reason == "reconstructs"
+    assert decision.noise_ratio == _report().noise_ratio
+
+
+def test_decide_demotes_on_noise_ratio_alone_even_with_a_tiny_absolute_error():
+    """This is the case the normalization exists for: an absolute error far under the
+    default tau, but no better than noise for its shape, must still be demoted."""
+    report = _report(relative_error=0.001, noise_ratio=0.99)
+    decision = decide("router.weight", _policy(noise_ratio_tau=0.96), report=report)
+    assert decision.keep_in_fallback is True
+    assert decision.reason == "incompressible"
+
+
+def test_decide_converts_on_a_favourable_ratio_even_near_the_absolute_tau():
+    """The converse of the case above: a tensor whose absolute error sits close to (but
+    under) tau is still converted if it is well below the noise floor for its shape --
+    the ratio does the discriminating, the absolute bound is only a sanity cap."""
+    report = _report(relative_error=0.04, noise_ratio=0.7)
+    decision = decide("layer.weight", _policy(reconstruction_tau=0.05, noise_ratio_tau=0.96), report=report)
+    assert decision.keep_in_fallback is False
+    assert decision.reason == "reconstructs"
+
+
+def test_absolute_bound_is_checked_before_the_noise_ratio():
+    """A format that is too coarse for the *whole model* -- every tensor over the absolute
+    tau -- must report ``reconstruction_error``, not ``incompressible``, even when the ratio
+    also fails. This is the MXFP4-on-GLM case: the ratio ordering there is not just weak but
+    inverted, so attributing the demotion to the ratio would misdescribe why it happened."""
+    report = _report(relative_error=0.2, noise_ratio=1.5)
+    decision = decide("layer.weight", _policy(reconstruction_tau=0.05, noise_ratio_tau=0.96), report=report)
+    assert decision.keep_in_fallback is True
+    assert decision.reason == "reconstruction_error"
+
+
+def test_worst_block_gate_still_applies_after_the_ratio_and_absolute_gates_pass():
+    """Block collapse can hide behind a good aggregate and a good ratio alike, so the
+    worst-block gate must still catch it as the third and final check."""
+    report = _report(relative_error=0.01, noise_ratio=0.5, worst_block_error=0.9)
+    decision = decide("layer.weight", _policy(worst_block_tau=0.15), report=report)
+    assert decision.keep_in_fallback is True
+    assert decision.reason == "worst_block_error"
+
+
+def test_outlier_veto_takes_priority_over_every_reconstruction_gate():
+    """Calibration evidence about activations is checked before any weight-only gate,
+    including the new ratio -- a weight statistic provably cannot see an activation outlier."""
+    stats = OutlierStats(ratio=50.0, max_abs=10.0, argmax_channel=0, num_samples=32)
+    decision = decide("layer.weight", _policy(), report=_report(), outlier_stats=stats)
+    assert decision.keep_in_fallback is True
+    assert decision.reason == "outlier_veto"
+
+
+def test_unmeasurable_tensor_is_demoted_without_consulting_any_gate():
+    decision = decide("layer.weight", _policy(), report=None)
+    assert decision.keep_in_fallback is True
+    assert decision.reason == "unmeasurable"
+    assert decision.noise_ratio is None
+
+
+def test_precision_policy_rejects_a_non_positive_noise_ratio_tau():
+    with pytest.raises(ValueError, match="noise_ratio_tau"):
+        _policy(noise_ratio_tau=0.0)
+
+
+def test_precision_policy_defaults_match_the_module_constants():
+    policy = _policy()
+    assert policy.noise_ratio_tau == DEFAULT_NOISE_RATIO_TAU
+    assert policy.reconstruction_tau == DEFAULT_RECONSTRUCTION_TAU
+    assert policy.hessian_budget_bytes == DEFAULT_HESSIAN_BUDGET_BYTES

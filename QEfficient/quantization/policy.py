@@ -17,7 +17,12 @@ Two rules, in priority order, and only rules that have measurement behind them:
    calibration needed, and on QAIC it is the whole error model -- weights are decompressed to the
    fallback precision before the multiply, so a round trip that reproduces the tensor introduces
    no error the matmul can see. This is the "functionality first" gate: it is what is available
-   the moment the model loads.
+   the moment the model loads. The discriminating threshold is ``noise_ratio_tau``, on the error
+   measured *relative to a same-shape gaussian*, because an absolute error level does not transfer
+   between models: on the published ``zai-org/GLM-5.2-FP8`` checkpoint the ratio separates the
+   authors' own ``modules_to_not_convert`` list from the matmuls they converted under a single
+   threshold in both FP8 and MXFP6 numerics, where the absolute gaps sit in two different places
+   and both far below the default absolute tau.
 2. **Outlier veto** (:mod:`QEfficient.quantization.outlier`), when calibration ran. Activation
    outliers are the one mechanism a weight statistic provably cannot see, and the one that
    discriminates by bit width: at a 20x channel outlier, 47.4% of a 32-element block's neighbours
@@ -41,6 +46,7 @@ from QEfficient.quantization.formats import FORMATS, MXFormat, get_format
 from QEfficient.quantization.fp8 import FP8Granularity, FP8Spec
 from QEfficient.quantization.outlier import DEFAULT_OUTLIER_VETO_RATIO, OutlierStats
 from QEfficient.quantization.reconstruction import (
+    DEFAULT_NOISE_RATIO_TAU,
     DEFAULT_RECONSTRUCTION_TAU,
     DEFAULT_WORST_BLOCK_TAU,
     QuantSpec,
@@ -126,13 +132,14 @@ class PrecisionPolicy:
 
     precision: QuantSpec
     fallback: Fallback
+    noise_ratio_tau: float = DEFAULT_NOISE_RATIO_TAU
     reconstruction_tau: float = DEFAULT_RECONSTRUCTION_TAU
     worst_block_tau: float = DEFAULT_WORST_BLOCK_TAU
     outlier_veto_ratio: float = DEFAULT_OUTLIER_VETO_RATIO
     hessian_budget_bytes: int = DEFAULT_HESSIAN_BUDGET_BYTES
 
     def __post_init__(self):
-        for name in ("reconstruction_tau", "worst_block_tau", "outlier_veto_ratio"):
+        for name in ("noise_ratio_tau", "reconstruction_tau", "worst_block_tau", "outlier_veto_ratio"):
             value = getattr(self, name)
             if not value > 0:
                 raise ValueError(f"{name} must be positive, got {value}")
@@ -187,6 +194,7 @@ class Decision:
     keep_in_fallback: bool
     reason: str
     relative_error: Optional[float] = None
+    noise_ratio: Optional[float] = None
     worst_block_error: Optional[float] = None
     collapsed_fraction: Optional[float] = None
     outlier_ratio: Optional[float] = None
@@ -213,6 +221,7 @@ def decide(
     """
     common = dict(
         relative_error=None if report is None else report.relative_error,
+        noise_ratio=None if report is None else report.noise_ratio,
         worst_block_error=None if report is None else report.worst_block_error,
         collapsed_fraction=None if report is None else report.collapsed_fraction,
         outlier_ratio=None if outlier_stats is None else outlier_stats.ratio,
@@ -226,8 +235,17 @@ def decide(
     if outlier_stats is not None and outlier_stats.vetoes(policy.outlier_veto_ratio):
         return Decision(fqn=fqn, keep_in_fallback=True, reason="outlier_veto", **common)
 
+    # The absolute bound is checked before the ratio, though the ratio is the discriminating
+    # gate. A format too coarse for the model *at all* fails absolutely, and reporting that as
+    # "incompressible" would misattribute it: at MXFP4 on GLM-5.2-FP8 every tensor exceeds the
+    # absolute tau, and the ratio ordering there is not merely weak but inverted, because a
+    # 4-bit grid interacts with distribution shape and gaussian stops being a valid baseline.
+    # Testing absolutely first means that case reports the reason that actually applies.
     if report.relative_error > policy.reconstruction_tau:
         return Decision(fqn=fqn, keep_in_fallback=True, reason="reconstruction_error", **common)
+
+    if report.noise_ratio > policy.noise_ratio_tau:
+        return Decision(fqn=fqn, keep_in_fallback=True, reason="incompressible", **common)
 
     if report.worst_block_error > policy.worst_block_tau:
         return Decision(fqn=fqn, keep_in_fallback=True, reason="worst_block_error", **common)

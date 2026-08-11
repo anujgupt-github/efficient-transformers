@@ -94,10 +94,11 @@ def write_npi(
     if not node_names:
         logger.warning(
             "No tensors were demoted at precision=%s, so %s is empty and compiling with it "
-            "changes nothing. Every candidate reconstructed within tau=%s.",
+            "changes nothing. Every candidate reconstructed better than a same-shape gaussian by "
+            "at least the noise_ratio_tau=%s margin.",
             policy.precision_label,
             policy.npi_key,
-            policy.reconstruction_tau,
+            policy.noise_ratio_tau,
         )
 
     path = Path(path)
@@ -118,6 +119,7 @@ def write_manifest(
         "policy": {
             "precision": policy.precision_label,
             "fallback": policy.fallback.value,
+            "noise_ratio_tau": policy.noise_ratio_tau,
             "reconstruction_tau": policy.reconstruction_tau,
             "worst_block_tau": policy.worst_block_tau,
             "outlier_veto_ratio": policy.outlier_veto_ratio,
@@ -144,6 +146,7 @@ def write_manifest(
                 "keep_in_fallback": decision.keep_in_fallback,
                 "reason": decision.reason,
                 "relative_error": decision.relative_error,
+                "noise_ratio": decision.noise_ratio,
                 "worst_block_error": decision.worst_block_error,
                 "collapsed_fraction": decision.collapsed_fraction,
                 "outlier_ratio": decision.outlier_ratio,

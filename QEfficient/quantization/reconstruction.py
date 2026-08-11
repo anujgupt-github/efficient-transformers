@@ -35,20 +35,61 @@ with its trailing vectors **0.01x**. So the metric is sound to within about 2x, 
 :mod:`QEfficient.quantization.hessian` exists to replace the bound with a measurement when
 calibration data is available.
 
-**What it does not do.** It cannot reproduce a structural exclusion list. Measured on real
-``Qwen/Qwen3.5-397B-A17B`` weights, every weight-only statistic -- aggregate relerr, worst-block
-relerr, block dynamic range, kurtosis, and all three FP8 granularities -- *overlaps* between the
-tensors modelOpt excluded and the routed expert stacks it converted. The routed stacks it
-converted score 0.0280-0.0284 at MXFP6 against 0.0282-0.0307 for the tensors it excluded: lower
-error, excluded group higher. No threshold on any of these orders the two groups correctly,
-because that list is structural -- exactly the 45 ``linear_attention`` plus 15
-``full_attention`` layers, all 60 shared experts, and ``lm_head``, together 1.7% of parameters --
-and not a per-tensor measurement. This module reports what it measures; it does not encode a
-name-based prior.
+**Why the error is reported relative to noise.** Absolute relative error is not comparable across
+models. A block-scaled format has an almost fixed relative error on *unstructured* data -- MXFP6
+lands at 0.0284 and block2d FP8 at 0.0264 on iid gaussian tensors, within 1e-4 across every shape
+measured -- because a shared exponent plus a fixed mantissa width is a fixed relative step, and
+nothing about a shape changes that. So the informative quantity is not how large the error is but
+how far *below* the noise level it falls: ``noise_ratio = relative_error / relerr(gaussian of the
+same shape)``. A ratio near 1.0 says the format found no structure to exploit; a ratio well under
+1.0 says the tensor is compressible and the round trip is exploiting real structure.
+
+This is what makes one threshold transfer between models and between numerics. Measured on the
+published ``zai-org/GLM-5.2-FP8`` checkpoint, 77 tensors from its own
+``modules_to_not_convert`` list against 18 converted matmuls from the same layers, weights read
+directly from the checkpoint shards:
+
+============  ==================  ==================  =====================
+numerics      excluded, absolute  excluded, ratio     converted, ratio
+============  ==================  ==================  =====================
+FP8 128x128    0.0261-0.0266       0.988-1.004         0.871-0.950
+MXFP6 E2M3     0.0281-0.0347       0.992-1.222         0.713-0.790
+============  ==================  ==================  =====================
+
+Both groups are separated perfectly (AUC 1.0), but the *absolute* gaps sit at (0.0251, 0.0261]
+and (0.0224, 0.0281] -- two different places, neither near a shipped constant, and both far below
+an absolute tau of 0.05 that would have demoted nothing. The *ratio* gaps are (0.950, 0.988] and
+(0.790, 0.992], and a single default sits inside both. The mechanism is that GLM's excluded
+tensors are mostly MoE routers: small, high-entropy, indistinguishable from noise, which is
+plausibly why their authors excluded them.
+
+**Where the ratio is valid.** At 6 and 8 bits, measured. At 4 bits it *inverts*: on the same GLM
+tensors MXFP4 puts the excluded group at 0.896-1.060 and the converted group at 1.076-1.407, an
+AUC of 0.0. The cause is that gaussian stops being a valid stand-in for "incompressible" once the
+grid is coarse enough to interact with distribution shape -- GLM's converted projections are
+sub-gaussian (kurtosis 1.2) and fare *worse* than gaussian at 4 bits, while its leptokurtic
+routers (kurtosis 3.4) fare no worse than they already did. This is contained rather than
+dangerous: every one of those 95 tensors exceeds the absolute ``tau`` at MXFP4 (relerr
+0.103-0.162), so the absolute gate demotes them all and is checked first, and the verdict is
+"this format is too coarse for this model" rather than a per-tensor ranking nobody should trust.
+The ratio is a 6-and-8-bit instrument; below that the absolute bound is what carries the answer.
+
+**What it still does not do.** It does not reproduce a *structural* exclusion list. Measured on
+real ``Qwen/Qwen3.5-397B-A17B`` weights, every weight-only statistic -- aggregate relerr,
+worst-block relerr, block dynamic range, kurtosis, and all three FP8 granularities -- *overlaps*
+between the tensors modelOpt excluded and the routed expert stacks it converted, and normalizing
+does not separate them either (0.986-1.000 converted against 0.993-1.081 excluded, still
+overlapping, excluded group merely higher on average). No threshold orders those two groups,
+because that list is structural -- exactly the 45 ``linear_attention`` plus 15 ``full_attention``
+layers, all 60 shared experts, and ``lm_head``, together 1.7% of parameters -- and not a
+per-tensor measurement. GLM's list is recoverable and Qwen's is not, and the difference is
+whether the list was drawn from the tensors or from the architecture. This module reports what it
+measures; it does not encode a name-based prior.
 """
 
 from dataclasses import dataclass
-from typing import Union
+from functools import lru_cache
+from typing import Tuple, Union
 
 import torch
 
@@ -60,11 +101,30 @@ from QEfficient.quantization.fp8 import FP8Spec, quantize_fp8
 # ~0.028, per-channel FP8 E4M3 ~0.026, MXFP4 E2M1 ~0.115. The default sits above the 6-bit and
 # 8-bit cluster and well below the 4-bit one, so it admits MXFP6/FP8 and refers MXFP4 tensors for
 # a calibrated second opinion rather than passing them on a weight statistic alone.
+#
+# This gate is a *sanity bound*, not the discriminator: it is deliberately loose, because an
+# absolute error level does not transfer between models. DEFAULT_NOISE_RATIO_TAU is what
+# separates tensors within one model.
 DEFAULT_RECONSTRUCTION_TAU = 0.05
+
+# noise_ratio at or below this is treated as safe to convert: the round trip beat a same-shape
+# gaussian by this margin, so the format found structure to exploit. Placed inside both measured
+# GLM-5.2-FP8 separating gaps -- (0.950, 0.988] in the checkpoint's own FP8 128x128 numerics and
+# (0.790, 0.992] in MXFP6 E2M3 -- which is the property an absolute tau does not have. Nearer the
+# upper end of the intersection because the conservative direction is to demote: a tensor at 0.95
+# is barely more compressible than noise.
+DEFAULT_NOISE_RATIO_TAU = 0.96
 
 # A single 32-element block reconstructed this badly is reported even when the aggregate passes.
 # Set above the ~0.07 worst-block figure MXFP6 reaches on well-behaved real tensors.
 DEFAULT_WORST_BLOCK_TAU = 0.15
+
+# Rows of gaussian reference generated per shape. The reference is a *block* statistic, so it
+# converges from a sample: across every GLM shape a 256-row probe reproduces the full-height
+# figure to within 1e-4, against 3.8 GB for a full-height lm_head reference that OOM-killed two
+# measurement passes. Columns are never capped -- the last axis is the block axis.
+_REFERENCE_MAX_ROWS = 256
+_REFERENCE_SEED = 0
 
 # Block width the per-block statistics are computed over. Matches the MX block size: a block is
 # the unit that shares one exponent, so it is the unit where collapse happens.
@@ -92,13 +152,47 @@ def dequantize(weight: torch.Tensor, spec: QuantSpec) -> torch.Tensor:
     raise TypeError(f"expected an MXFormat or FP8Spec, got {type(spec).__name__}")
 
 
+def _reference_shape(shape: Tuple[int, ...], spec: QuantSpec) -> Tuple[int, ...]:
+    """Shape of the gaussian probe standing in for ``shape``.
+
+    The last axis is never capped: it is the axis MX blocks are cut along, so shortening it would
+    change how many elements share an exponent. Every other axis is capped, but never below the
+    tile height an FP8 ``block2d`` scale covers -- a probe shorter than one tile would be padded,
+    and a partial tile is scaled from fewer real elements, which biases the reference.
+    """
+    cap = _REFERENCE_MAX_ROWS
+    if isinstance(spec, FP8Spec) and spec.block_shape is not None:
+        cap = max(cap, spec.block_shape[0])
+    return tuple(min(size, cap) for size in shape[:-1]) + shape[-1:]
+
+
+@lru_cache(maxsize=128)
+def _noise_relative_error(shape: Tuple[int, ...], spec: QuantSpec) -> float:
+    """Relative reconstruction error ``spec`` reaches on iid gaussian data of ``shape``.
+
+    The incompressible baseline: unstructured data offers a block-scaled format nothing to
+    exploit, so this is the error floor a real tensor is measured against. Cached because a model
+    has a handful of distinct weight shapes and thousands of weights, and seeded so a manifest is
+    reproducible.
+    """
+    generator = torch.Generator().manual_seed(_REFERENCE_SEED)
+    probe = torch.randn(*_reference_shape(shape, spec), generator=generator)
+    rebuilt = dequantize(probe, spec).to(torch.float32)
+    return float((rebuilt - probe).norm() / probe.norm())
+
+
 @dataclass(frozen=True)
 class ReconstructionReport:
     """Round-trip fidelity for one tensor under one precision.
 
     Attributes:
-        relative_error: ``||dW||_F / ||W||_F``. The headline number; bounds relative output
-            error up to the conditioning of the activations.
+        relative_error: ``||dW||_F / ||W||_F``. Bounds relative output error up to the
+            conditioning of the activations.
+        noise_ratio: ``relative_error`` divided by what the same format reaches on a same-shape
+            gaussian tensor. The headline number, and the one a threshold is set on: 1.0 means
+            the round trip did no better than on noise, and well below 1.0 means the tensor has
+            structure the format captured. Comparable across shapes, formats, and models in a
+            way ``relative_error`` is not.
         worst_block_error: Largest relative error over any single ``block_size``-element run.
             The aggregate hides a locally destroyed block in a large tensor.
         p999_block_error: 99.9th percentile of the same per-block errors, which distinguishes
@@ -110,6 +204,7 @@ class ReconstructionReport:
     """
 
     relative_error: float
+    noise_ratio: float
     worst_block_error: float
     p999_block_error: float
     collapsed_fraction: float
@@ -120,14 +215,22 @@ class ReconstructionReport:
         self,
         tau: float = DEFAULT_RECONSTRUCTION_TAU,
         worst_block_tau: float = DEFAULT_WORST_BLOCK_TAU,
+        noise_ratio_tau: float = DEFAULT_NOISE_RATIO_TAU,
     ) -> bool:
         """Whether the round trip reproduced the tensor well enough to convert it.
 
-        Both gates must pass: the aggregate error carries the linear output-error bound, and the
-        worst-block gate catches a tensor whose aggregate is fine because the damage is confined
-        to a few blocks -- which is exactly what block collapse looks like.
+        Three gates, and all must pass. ``noise_ratio`` is the discriminating one -- it asks
+        whether the format found any structure to exploit, and it is the only one of the three
+        whose threshold transfers between models. ``tau`` remains a loose absolute bound, so a
+        format that is simply too coarse for a model cannot pass on a favourable ratio alone.
+        ``worst_block_tau`` catches a tensor whose aggregate is fine because the damage is
+        confined to a few blocks -- which is exactly what block collapse looks like.
         """
-        return self.relative_error <= tau and self.worst_block_error <= worst_block_tau
+        return (
+            self.noise_ratio <= noise_ratio_tau
+            and self.relative_error <= tau
+            and self.worst_block_error <= worst_block_tau
+        )
 
 
 def _block_relative_errors(weight: torch.Tensor, reconstructed: torch.Tensor) -> torch.Tensor:
@@ -178,8 +281,13 @@ def reconstruction_report(weight: torch.Tensor, spec: QuantSpec) -> Reconstructi
 
     non_zero = original != 0
     collapsed = non_zero & (rebuilt == 0)
+    relative_error = float(delta.norm() / norm)
+    noise_floor = _noise_relative_error(tuple(original.shape), spec)
     return ReconstructionReport(
-        relative_error=float(delta.norm() / norm),
+        relative_error=relative_error,
+        # A format with no error at all on noise (a lossless round trip) leaves the ratio
+        # undefined; reporting 1.0 keeps it on the conservative side of the gate.
+        noise_ratio=relative_error / noise_floor if noise_floor > 0 else 1.0,
         worst_block_error=float(block_errors.max()),
         p999_block_error=float(quantile_source.quantile(0.999)),
         collapsed_fraction=float(collapsed.sum() / non_zero.sum().clamp_min(1)),

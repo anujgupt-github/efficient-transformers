@@ -49,6 +49,7 @@ _CONFIG_KEYS = frozenset(
         "precision",
         "fallback",
         "fp8_block_shape",
+        "noise_ratio_tau",
         "reconstruction_tau",
         "worst_block_tau",
         "outlier_veto_ratio",
@@ -96,7 +97,13 @@ class SimulateNumericsConfig:
 
         thresholds = {
             key: config[key]
-            for key in ("reconstruction_tau", "worst_block_tau", "outlier_veto_ratio", "hessian_budget_bytes")
+            for key in (
+                "noise_ratio_tau",
+                "reconstruction_tau",
+                "worst_block_tau",
+                "outlier_veto_ratio",
+                "hessian_budget_bytes",
+            )
             if key in config
         }
         return cls(
