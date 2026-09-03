@@ -29,16 +29,25 @@ properties asserted here are the ones a wrong exclude list would violate:
     stacks, bare-parameter routers), resolves the contracted axis by observation rather
     than convention, and refuses to guess when the shape is ambiguous. A score is only as
     correct as the axis it was contracted over, which is why this lives with the math.
+  - the ``simulate_numerics`` entry point turns all of the above into two files: a config
+    that rejects a typo instead of silently dropping a threshold, a run that demotes a
+    noise-like tensor and converts a compressible one *through a real export graph*, and
+    artifacts that are byte-reproducible -- because a manifest whose bytes move between
+    runs cannot be diffed, and a diff is the only way a reviewer can argue with a verdict.
 
 All tests run on CPU in seconds with no model downloads.
 """
 
 import copy
 import io
+import json
+import sys
+from pathlib import Path
 
 import onnx
 import pytest
 import torch
+import yaml
 from onnx import helper
 from torch import nn
 
@@ -53,7 +62,7 @@ from QEfficient.quantization.candidates import (
     enumerate_candidates,
     resolve_contract_dim,
 )
-from QEfficient.quantization.formats import get_format, quantize_blocks
+from QEfficient.quantization.formats import get_format, lut_digest, quantize_blocks
 from QEfficient.quantization.fp8 import FP8Granularity, FP8Spec
 from QEfficient.quantization.hessian import (
     DEFAULT_RIDGE,
@@ -66,6 +75,11 @@ from QEfficient.quantization.hessian import (
     select_mode,
     sensitivity,
 )
+from QEfficient.quantization.manifest import (
+    demoted_node_names,
+    write_manifest,
+    write_npi,
+)
 from QEfficient.quantization.outlier import (
     DEFAULT_OUTLIER_VETO_RATIO,
     OutlierAccumulator,
@@ -74,6 +88,7 @@ from QEfficient.quantization.outlier import (
 )
 from QEfficient.quantization.policy import (
     DEFAULT_HESSIAN_BUDGET_BYTES,
+    Decision,
     Fallback,
     PrecisionPolicy,
     decide,
@@ -83,6 +98,12 @@ from QEfficient.quantization.reconstruction import (
     DEFAULT_RECONSTRUCTION_TAU,
     ReconstructionReport,
     reconstruction_report,
+)
+from QEfficient.quantization.simulate import (
+    DEFAULT_CALIBRATION_SEQ_LEN,
+    SimulateNumericsConfig,
+    _candidates_from_bindings,
+    simulate,
 )
 
 BYTES_PER_FP32 = 4
@@ -1348,3 +1369,620 @@ def test_precision_policy_defaults_match_the_module_constants():
     assert policy.noise_ratio_tau == DEFAULT_NOISE_RATIO_TAU
     assert policy.reconstruction_tau == DEFAULT_RECONSTRUCTION_TAU
     assert policy.hessian_budget_bytes == DEFAULT_HESSIAN_BUDGET_BYTES
+
+
+# --------------------------------------------------------------------------------------
+# The request surface: qaic_config["simulate_numerics"] -> a validated policy
+# --------------------------------------------------------------------------------------
+#
+# This dict is the whole user-facing API, and it is parsed eagerly at from_pretrained time
+# precisely so that a mistake in it surfaces while the user is still looking at that call.
+# Every case below is therefore about *refusing* rather than about defaulting: a threshold
+# the user believed they had set but which was silently dropped is the one failure mode
+# that produces a plausible-looking exclusion list nobody can account for.
+
+
+def _simulate_config(**overrides):
+    config = {"precision": "mxfp6_e2m3", "fallback": "float16"}
+    config.update(overrides)
+    return SimulateNumericsConfig.from_qaic_config(config)
+
+
+def test_config_resolves_precision_and_fallback_names():
+    config = _simulate_config()
+    assert config.policy.precision_label == "mxfp6_e2m3"
+    assert config.policy.fallback is Fallback.FLOAT16
+    assert config.policy.npi_key == "FP16NodeInstanceNames"
+
+
+def test_config_rejects_an_unknown_key_and_lists_the_available_ones():
+    """A misspelled threshold must not be silently ignored.
+
+    ``noise_ratio_tao`` for ``noise_ratio_tau`` would otherwise leave the default threshold
+    in place while the user believed they had moved it -- and the run would still emit a
+    complete, confident, wrong exclusion list. The message names the available keys because
+    that is what makes the typo self-correcting.
+    """
+    with pytest.raises(ValueError, match="Unknown simulate_numerics key"):
+        _simulate_config(noise_ratio_tao=0.9)
+
+
+@pytest.mark.parametrize("missing", ["precision", "fallback"])
+def test_config_requires_both_precision_and_fallback(missing):
+    """Neither half has a defensible default: the precision is what the user is testing, and
+    the fallback is a property of the part they are running on."""
+    config = {"precision": "mxfp6_e2m3", "fallback": "float16"}
+    del config[missing]
+    with pytest.raises(ValueError, match=f"requires '{missing}'"):
+        SimulateNumericsConfig.from_qaic_config(config)
+
+
+@pytest.mark.parametrize("config", [["mxfp6_e2m3"], "mxfp6_e2m3", None, 6])
+def test_config_rejects_a_non_dict(config):
+    with pytest.raises(ValueError, match="must be a dict"):
+        SimulateNumericsConfig.from_qaic_config(config)
+
+
+def test_config_rejects_an_unknown_precision_name():
+    with pytest.raises(KeyError, match="Unknown precision"):
+        _simulate_config(precision="mxfp6")
+
+
+def test_config_rejects_an_unknown_fallback_name():
+    with pytest.raises(ValueError, match="Unknown fallback"):
+        _simulate_config(fallback="float8")
+
+
+def test_config_forwards_thresholds_to_the_policy_and_defaults_the_rest():
+    """The keys that are accepted have to actually reach the policy, or the validation above
+    would be guarding a value that never gets used."""
+    config = _simulate_config(noise_ratio_tau=0.5, worst_block_tau=0.3)
+    assert config.policy.noise_ratio_tau == 0.5
+    assert config.policy.worst_block_tau == 0.3
+    assert config.policy.reconstruction_tau == DEFAULT_RECONSTRUCTION_TAU
+
+
+def test_config_requires_a_block_shape_for_block2d_fp8():
+    """An FP8 block2d scale tile has no default: it has to match the checkpoint's own
+    ``weight_block_size``, and guessing it would misreport the error."""
+    with pytest.raises(ValueError, match="fp8_block_shape"):
+        _simulate_config(precision="fp8_e4m3_block2d")
+
+    config = _simulate_config(precision="fp8_e4m3_block2d", fp8_block_shape=(128, 128))
+    assert config.policy.precision.block_shape == (128, 128)
+
+
+def test_config_is_hashable_so_it_can_be_carried_on_a_frozen_model_attribute():
+    """``calibration_prompts`` is normalized to a tuple rather than kept as the caller's
+    list for exactly this reason; a list would make the frozen dataclass unhashable."""
+    assert hash(_simulate_config(calibration_prompts=["one", "two"])) == hash(
+        _simulate_config(calibration_prompts=["one", "two"])
+    )
+
+
+def test_calibration_prompts_absent_leaves_the_run_weight_only():
+    config = _simulate_config()
+    assert config.calibration_prompts is None
+    assert config.calibration_seq_len == DEFAULT_CALIBRATION_SEQ_LEN
+
+
+def test_calibration_prompts_accept_a_list_of_strings():
+    assert _simulate_config(calibration_prompts=["alpha", "beta"]).calibration_prompts == ("alpha", "beta")
+
+
+def test_calibration_prompts_read_a_newline_separated_file(tmp_path):
+    """A prompts file is the form a real calibration set arrives in. Blank lines are dropped
+    and surrounding whitespace stripped, so a trailing newline does not become an empty
+    prompt that contributes an all-padding forward pass to the Hessian."""
+    path = tmp_path / "prompts.txt"
+    path.write_text("  alpha  \n\nbeta\n")
+    assert _simulate_config(calibration_prompts=str(path)).calibration_prompts == ("alpha", "beta")
+
+
+def test_calibration_prompts_file_of_only_blank_lines_raises(tmp_path):
+    """Silently scoring weight-only here would report a calibrated run that never calibrated."""
+    path = tmp_path / "prompts.txt"
+    path.write_text("\n  \n\n")
+    with pytest.raises(ValueError, match="no non-empty lines"):
+        _simulate_config(calibration_prompts=str(path))
+
+
+def test_calibration_prompts_path_that_does_not_exist_raises(tmp_path):
+    with pytest.raises(ValueError, match="neither a readable file nor a list"):
+        _simulate_config(calibration_prompts=str(tmp_path / "absent.txt"))
+
+
+def test_empty_calibration_prompts_list_raises_rather_than_meaning_no_calibration():
+    """``[]`` and omitting the key are different requests, and the ambiguous one is refused:
+    omitting it asks for a weight-only run, while ``[]`` asks for a calibrated run with no
+    data, which cannot be honoured."""
+    with pytest.raises(ValueError, match="omit the key"):
+        _simulate_config(calibration_prompts=[])
+
+
+@pytest.mark.parametrize("prompts", [42, {"a": "b"}, ["fine", 7]])
+def test_calibration_prompts_of_the_wrong_type_raise(prompts):
+    with pytest.raises(ValueError, match="must be a list of strings or a path"):
+        _simulate_config(calibration_prompts=prompts)
+
+
+# --------------------------------------------------------------------------------------
+# simulate(): a live torch model plus an exported graph -> the two artifacts
+# --------------------------------------------------------------------------------------
+#
+# The tests above and in the sections before them each pin one primitive. These pin the
+# composition, against a real ``torch.onnx.export`` graph rather than a hand-built one,
+# because the ordering constraint the entry point exists to enforce -- candidates come from
+# the live model, the contracted axis and the node names come from the graph -- is only
+# testable end to end. The fixture carries one deliberately noise-like weight and one
+# deliberately compressible one so the emitted YAML has to *discriminate*: a run that
+# demotes everything and a run that demotes nothing both look like success from the outside.
+
+SIMULATE_WIDTH = 128
+
+
+class _MixedCompressibility(nn.Module):
+    """Three weights the run must reach three different verdicts about.
+
+    ``noisy`` is iid gaussian, so a block-scaled format finds no structure and the round trip
+    lands at the noise floor -- demote. ``smooth`` carries the low-dynamic-range ramp
+    ``test_smooth_weight_has_noise_ratio_well_below_one`` pins, and it is bias-carrying so the
+    exporter emits ``Gemm`` with ``transB=1`` -- convert, over the *other* contracted axis.
+    ``experts`` is a 3-D ``bmm`` stack, gaussian, and demoted whole.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.noisy = nn.Linear(SIMULATE_WIDTH, SIMULATE_WIDTH, bias=False)
+        self.smooth = nn.Linear(SIMULATE_WIDTH, SIMULATE_WIDTH, bias=True)
+        self.experts = nn.Parameter(torch.randn(EXPERTS, SIMULATE_WIDTH, SIMULATE_WIDTH, generator=_generator(1)))
+        with torch.no_grad():
+            self.noisy.weight.copy_(torch.randn(SIMULATE_WIDTH, SIMULATE_WIDTH, generator=_generator(0)))
+            self.smooth.weight.copy_(
+                torch.ones(SIMULATE_WIDTH, SIMULATE_WIDTH) * torch.linspace(1.0, 2.0, SIMULATE_WIDTH)
+            )
+
+    def forward(self, x):
+        hidden = self.smooth(self.noisy(x))
+        return torch.bmm(hidden.unsqueeze(0).expand(EXPERTS, -1, -1), self.experts).sum(0)
+
+
+class _Unrelated(nn.Module):
+    """A model whose graph shares no parameter name with ``_MixedCompressibility``."""
+
+    def __init__(self):
+        super().__init__()
+        self.unrelated = nn.Linear(HIDDEN, HIDDEN, bias=False)
+
+    def forward(self, x):
+        return self.unrelated(x)
+
+
+def _export_to_file(model, example, path):
+    """Export to disk, because ``simulate`` takes a path -- it loads the graph with
+    ``load_external_data=False``, which only means anything for a file."""
+    torch.onnx.export(model, (example,), str(path), opset_version=17)
+    return path
+
+
+@pytest.fixture
+def simulate_fixture(tmp_path):
+    """A live model and its exported graph, the two inputs ``simulate`` composes."""
+    model = _MixedCompressibility().eval()
+    path = _export_to_file(model, torch.randn(EXPERTS, SIMULATE_WIDTH), tmp_path / "mixed.onnx")
+    return model, path
+
+
+def _verdicts(manifest_path):
+    """``{fqn: (keep_in_fallback, reason)}`` read back out of the manifest."""
+    payload = json.loads(Path(manifest_path).read_text())
+    return {tensor["fqn"]: (tensor["keep_in_fallback"], tensor["reason"]) for tensor in payload["tensors"]}
+
+
+def _npi_names(npi_path, policy):
+    return yaml.safe_load(Path(npi_path).read_text())[policy.npi_key]
+
+
+def test_simulate_demotes_the_noise_like_tensors_and_converts_the_compressible_one(simulate_fixture):
+    """The end-to-end property the whole harness exists for.
+
+    Both gaussian tensors are indistinguishable from noise for their shape and must be kept in
+    the fallback; the smooth one has structure the format captures and must be converted. A
+    run that cannot tell these three apart is not measuring anything, however well-formed its
+    output file is.
+    """
+    model, onnx_path = simulate_fixture
+    policy = PrecisionPolicy.build("mxfp6_e2m3", Fallback.FLOAT16)
+
+    npi_path, manifest_path = simulate(model, onnx_path, SimulateNumericsConfig(policy=policy))
+
+    assert _verdicts(manifest_path) == {
+        "experts": (True, "incompressible"),
+        "noisy.weight": (True, "incompressible"),
+        "smooth.weight": (False, "reconstructs"),
+    }
+    assert len(_npi_names(npi_path, policy)) == 2
+
+
+def test_simulate_names_nodes_the_graph_actually_contains(simulate_fixture):
+    """The YAML is only useful if the compiler can resolve every name in it.
+
+    Asserted against node outputs read off the graph rather than against literal strings, so
+    the test defends the agreement between file and graph rather than one exporter's naming.
+    """
+    model, onnx_path = simulate_fixture
+    policy = PrecisionPolicy.build("mxfp6_e2m3", Fallback.FLOAT16)
+
+    npi_path, _ = simulate(model, onnx_path, SimulateNumericsConfig(policy=policy))
+
+    graph = onnx.load(str(onnx_path), load_external_data=False)
+    valid_outputs = {output for node in graph.graph.node for output in node.output}
+    names = _npi_names(npi_path, policy)
+    assert names, "nothing was demoted, so this test would pass vacuously"
+    assert set(names) <= valid_outputs
+
+
+def test_simulate_binds_the_converted_tensor_too_so_a_reviewer_can_see_what_was_kept(simulate_fixture):
+    """The manifest records every candidate, not only the demoted ones -- the converted
+    tensors are the half of the decision a reviewer most needs to check."""
+    model, onnx_path = simulate_fixture
+    _, manifest_path = simulate(model, onnx_path, _simulate_config())
+
+    payload = json.loads(Path(manifest_path).read_text())
+    assert payload["summary"]["candidates"] == 3
+    assert payload["summary"]["demoted"] == 2
+    assert all(tensor["node"] is not None for tensor in payload["tensors"])
+
+
+def test_simulate_artifacts_land_beside_the_graph_by_default(simulate_fixture):
+    model, onnx_path = simulate_fixture
+    npi_path, manifest_path = simulate(model, onnx_path, _simulate_config())
+
+    assert Path(npi_path) == onnx_path.parent / "mixed_simulate_numerics_npi.yaml"
+    assert Path(manifest_path) == onnx_path.parent / "mixed_simulate_numerics_manifest.json"
+
+
+def test_simulate_honours_an_explicit_output_dir(simulate_fixture, tmp_path):
+    model, onnx_path = simulate_fixture
+    elsewhere = tmp_path / "artifacts"
+    elsewhere.mkdir()
+
+    npi_path, manifest_path = simulate(model, onnx_path, _simulate_config(), output_dir=elsewhere)
+
+    assert Path(npi_path).parent == elsewhere
+    assert Path(manifest_path).parent == elsewhere
+
+
+def test_simulate_is_byte_reproducible(simulate_fixture, tmp_path):
+    """Step 4's exit criterion. Two runs on one model and one graph must produce identical
+    bytes, or the manifest cannot be diffed -- and a diff is the only way to see what moved
+    when a threshold or a numerics table changes. The gaussian noise reference is seeded and
+    the tensor order follows ``named_parameters()`` for this reason.
+    """
+    model, onnx_path = simulate_fixture
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+
+    npi_a, manifest_a = simulate(model, onnx_path, _simulate_config(), output_dir=first)
+    npi_b, manifest_b = simulate(model, onnx_path, _simulate_config(), output_dir=second)
+
+    assert Path(npi_a).read_bytes() == Path(npi_b).read_bytes()
+    assert Path(manifest_a).read_bytes() == Path(manifest_b).read_bytes()
+
+
+def test_simulate_records_activation_evidence_when_a_calibration_stream_is_given(simulate_fixture, tmp_path):
+    """Calibration is the refinement, not the prerequisite: the same run with a stream must
+    additionally report the outlier ratio and a measured Hessian score per tensor, which are
+    the two things the weight-only path leaves as ``None``."""
+    model, onnx_path = simulate_fixture
+    batches = [{"x": torch.randn(8, SIMULATE_WIDTH, generator=_generator(seed))} for seed in range(3)]
+    weight_only_dir = tmp_path / "weight_only"
+    calibrated_dir = tmp_path / "calibrated"
+    weight_only_dir.mkdir()
+    calibrated_dir.mkdir()
+
+    _, weight_only = simulate(model, onnx_path, _simulate_config(), output_dir=weight_only_dir)
+    baseline = json.loads(Path(weight_only).read_text())["tensors"]
+    assert all(tensor["outlier_ratio"] is None and tensor["sensitivity"] is None for tensor in baseline)
+
+    _, calibrated = simulate(model, onnx_path, _simulate_config(), batches=batches, output_dir=calibrated_dir)
+    observed = {tensor["fqn"]: tensor for tensor in json.loads(Path(calibrated).read_text())["tensors"]}
+    # The 3-D stack is consumed by a bare `torch.bmm`, which has no owning module to hook, so
+    # only the two Linear weights are expected to carry activation evidence.
+    for fqn in ("noisy.weight", "smooth.weight"):
+        assert observed[fqn]["outlier_ratio"] is not None, f"{fqn} was scored without activation evidence"
+        assert observed[fqn]["sensitivity"] is not None
+        assert observed[fqn]["hessian"] in {"full", "blockdiag", "diag"}
+
+
+def test_simulate_refuses_a_graph_that_does_not_correspond_to_the_model(tmp_path):
+    """Scoring against someone else's graph would bind decisions to node names from a
+    different model. Reported as a mismatch rather than as an empty exclusion list, because
+    an empty list is a legitimate outcome and would hide this."""
+    model = _MixedCompressibility().eval()
+    other = _export_to_file(_Unrelated().eval(), torch.randn(EXPERTS, HIDDEN), tmp_path / "other.onnx")
+
+    with pytest.raises(ValueError, match="does not correspond to this model"):
+        simulate(model, other, _simulate_config())
+
+
+def test_simulate_refuses_offloaded_weights_before_computing_any_norm(tmp_path):
+    """The failure mode this guard replaces is a stack trace from inside a norm computation on
+    a meta tensor. Exercised the way it actually happens: export first with live weights, then
+    offload, then score against the graph that export produced."""
+    model = _MixedCompressibility().eval()
+    onnx_path = _export_to_file(model, torch.randn(EXPERTS, SIMULATE_WIDTH), tmp_path / "mixed.onnx")
+    with torch.no_grad():
+        for parameter in model.parameters():
+            torch.utils.swap_tensors(
+                parameter, nn.Parameter(torch.empty(parameter.shape, dtype=parameter.dtype, device="meta"))
+            )
+
+    with pytest.raises(ValueError, match="on the meta device"):
+        simulate(model, onnx_path, _simulate_config())
+
+
+def test_simulate_refuses_to_write_a_file_when_nothing_could_be_scored(simulate_fixture, monkeypatch):
+    """A guard on a case the binder should never produce, kept because the alternative is a
+    syntactically valid YAML that demotes nothing -- indistinguishable from "this model is
+    fine at this precision". Reproduced by emptying the binding, which is the only way the
+    candidate list can come back empty once liveness has already found parameters.
+    """
+    model, onnx_path = simulate_fixture
+    # The module has to be reached through sys.modules: QEfficient.quantization.__init__
+    # re-exports the `simulate` function, which shadows the same-named submodule attribute.
+    monkeypatch.setattr(sys.modules["QEfficient.quantization.simulate"], "bind", lambda graph, live: {})
+
+    with pytest.raises(ValueError, match="nothing to decide about"):
+        simulate(model, onnx_path, _simulate_config())
+
+
+def test_candidates_take_their_contracted_axis_from_the_graph_not_from_the_shape(simulate_fixture):
+    """Every weight in the fixture is square, so no shape-based rule can resolve its axis.
+
+    ``MatMul`` contracts the right operand's second-to-last axis and ``Gemm`` with
+    ``transB=1`` its last, and the two must come out differently here -- that difference is
+    the whole reason binding runs before candidate construction. The 3-D stack additionally
+    has to name axis 0 as its expert axis, which is the layout ``torch.bmm`` requires.
+    """
+    model, onnx_path = simulate_fixture
+    graph = onnx.load(str(onnx_path), load_external_data=False)
+    parameters = {fqn: p for fqn, p in model.named_parameters() if p.ndim in (2, 3)}
+
+    bindings = bind(graph, live_fqns(graph, parameters))
+    candidates = {candidate.fqn: candidate for candidate in _candidates_from_bindings(parameters, bindings)}
+
+    assert bindings["noisy.weight"].op_type == "MatMul"
+    assert candidates["noisy.weight"].contract_dim == 0
+    assert candidates["noisy.weight"].group_axis is None
+
+    assert bindings["smooth.weight"].transposed, "fixture no longer exports a transB=1 Gemm"
+    assert candidates["smooth.weight"].contract_dim == 1
+
+    assert candidates["experts"].contract_dim == 1
+    assert candidates["experts"].group_axis == 0
+
+
+def test_candidates_skip_a_parameter_the_graph_never_bound(simulate_fixture):
+    """``named_parameters()`` over-reports -- derived projections are registered beside the
+    checkpoint tensors they replace. An unbound name is dropped rather than scored, since a
+    decision about it could not be written to an NPI file anyway."""
+    model, onnx_path = simulate_fixture
+    graph = onnx.load(str(onnx_path), load_external_data=False)
+    parameters = {fqn: p for fqn, p in model.named_parameters() if p.ndim in (2, 3)}
+    bindings = bind(graph, live_fqns(graph, parameters))
+    del bindings["noisy.weight"]
+
+    fqns = {candidate.fqn for candidate in _candidates_from_bindings(parameters, bindings)}
+    assert "noisy.weight" not in fqns
+    assert fqns == set(bindings)
+
+
+# --------------------------------------------------------------------------------------
+# The two artifacts: the compiler's YAML and the reviewer's JSON
+# --------------------------------------------------------------------------------------
+#
+# The YAML is the only part the compiler reads, so its shape is a contract with a tool this
+# repository does not own: one key chosen by the fallback, holding node output names, in a
+# stable order. The JSON exists because the YAML is unreviewable on its own, so what is
+# tested here is that every field a reviewer would need to *disagree* with a verdict
+# survives the round trip to disk.
+
+
+def _decision(fqn, keep_in_fallback, reason="incompressible", **overrides):
+    fields = dict(
+        fqn=fqn,
+        keep_in_fallback=keep_in_fallback,
+        reason=reason,
+        relative_error=0.028,
+        noise_ratio=0.99,
+        worst_block_error=0.04,
+        collapsed_fraction=0.0,
+    )
+    fields.update(overrides)
+    return Decision(**fields)
+
+
+def test_npi_lists_only_demoted_nodes_under_the_key_the_fallback_selects(tmp_path):
+    decisions = [_decision("a.weight", True), _decision("b.weight", False, reason="reconstructs")]
+    policy = PrecisionPolicy.build("mxfp6_e2m3", Fallback.FLOAT16)
+
+    path = write_npi(tmp_path / "npi.yaml", decisions, {"a.weight": "node_a", "b.weight": "node_b"}, policy)
+
+    assert yaml.safe_load(Path(path).read_text()) == {"FP16NodeInstanceNames": ["node_a"]}
+
+
+def test_npi_deduplicates_two_tensors_that_share_one_node():
+    """A fused projection puts several parameters behind one graph node. Listing the node
+    twice is what ``generate_npi_file`` already avoids, and the compiler has no use for the
+    repeat."""
+    decisions = [_decision("gate.weight", True), _decision("up.weight", True), _decision("down.weight", True)]
+    binding = {"gate.weight": "fused", "up.weight": "fused", "down.weight": "down_node"}
+
+    names = demoted_node_names(decisions, binding)
+
+    assert names == ["fused", "down_node"]
+
+
+def test_npi_order_follows_the_decision_order(tmp_path):
+    """Decisions follow ``named_parameters()``, so pinning the order here is what makes the
+    reproducibility test above assert something stronger than "the same set"."""
+    decisions = [_decision(f"layer{index}.weight", True) for index in range(4)]
+    binding = {decision.fqn: f"node{index}" for index, decision in enumerate(decisions)}
+    policy = PrecisionPolicy.build("mxfp6_e2m3", Fallback.FLOAT16)
+
+    path = write_npi(tmp_path / "npi.yaml", decisions, binding, policy)
+
+    assert yaml.safe_load(Path(path).read_text())["FP16NodeInstanceNames"] == ["node0", "node1", "node2", "node3"]
+
+
+def test_npi_raises_when_a_demoted_tensor_has_no_node_to_name(tmp_path):
+    """Dropping it would emit a file that demotes fewer nodes than the analysis called for --
+    a silently weakened exclusion list, which is worse than a failed compile."""
+    decisions = [_decision("bound.weight", True), _decision("orphan.weight", True)]
+    policy = PrecisionPolicy.build("mxfp6_e2m3", Fallback.FLOAT16)
+
+    with pytest.raises(KeyError, match="orphan.weight"):
+        write_npi(tmp_path / "npi.yaml", decisions, {"bound.weight": "node_a"}, policy)
+
+
+def test_npi_ignores_a_missing_binding_for_a_converted_tensor(tmp_path):
+    """Only the demoted half of the list has to be nameable; a converted tensor contributes
+    no entry, so an absent binding for it is not an error."""
+    decisions = [_decision("bound.weight", True), _decision("free.weight", False, reason="reconstructs")]
+    policy = PrecisionPolicy.build("mxfp6_e2m3", Fallback.FLOAT16)
+
+    path = write_npi(tmp_path / "npi.yaml", decisions, {"bound.weight": "node_a"}, policy)
+
+    assert yaml.safe_load(Path(path).read_text())["FP16NodeInstanceNames"] == ["node_a"]
+
+
+def test_npi_writes_an_empty_list_and_warns_rather_than_raising(tmp_path, caplog):
+    """ "Nothing needs demoting" is a legitimate verdict, and it is also exactly what a
+    mis-scoped run looks like. So the file is written, and the ambiguity is pushed into the
+    log rather than resolved by guessing."""
+    policy = PrecisionPolicy.build("mxfp6_e2m3", Fallback.FLOAT16)
+
+    with caplog.at_level("WARNING", logger="QEfficient.quantization.manifest"):
+        path = write_npi(
+            tmp_path / "npi.yaml", [_decision("a.weight", False, reason="reconstructs")], {"a.weight": "node_a"}, policy
+        )
+
+    assert yaml.safe_load(Path(path).read_text()) == {"FP16NodeInstanceNames": []}
+    assert "No tensors were demoted" in caplog.text
+
+
+def test_npi_warns_when_the_key_is_one_no_checked_in_file_uses(tmp_path, caplog):
+    """``BF16NodeInstanceNames`` is derived from the requested fallback and appears in none of
+    the nine checked-in NPI files, so it is unproven against the compiler. It is still
+    emitted -- refusing would block a legitimate bfloat16 part -- but a rejected compile has
+    to be diagnosable from the log rather than mysterious."""
+    policy = PrecisionPolicy.build("mxfp6_e2m3", Fallback.BFLOAT16)
+    assert policy.npi_key_is_proven is False
+
+    with caplog.at_level("WARNING", logger="QEfficient.quantization.manifest"):
+        path = write_npi(tmp_path / "npi.yaml", [_decision("a.weight", True)], {"a.weight": "node_a"}, policy)
+
+    assert yaml.safe_load(Path(path).read_text()) == {"BF16NodeInstanceNames": ["node_a"]}
+    assert "unproven against the compiler" in caplog.text
+
+
+def test_manifest_records_the_evidence_behind_every_verdict(tmp_path):
+    """The manifest's reason for existing: a bare list of node names cannot be argued with.
+    Every field a reviewer would use to disagree has to survive to disk, for the converted
+    tensors as well as the demoted ones.
+    """
+    decisions = [
+        _decision("a.weight", True, outlier_ratio=44.0, sensitivity=0.02, hessian_label="full"),
+        _decision("b.weight", False, reason="reconstructs", noise_ratio=0.71),
+    ]
+    policy = PrecisionPolicy.build("mxfp6_e2m3", Fallback.FLOAT16, noise_ratio_tau=0.9)
+
+    path = write_manifest(tmp_path / "manifest.json", decisions, {"a.weight": "node_a", "b.weight": "node_b"}, policy)
+    payload = json.loads(Path(path).read_text())
+
+    assert payload["policy"] == {
+        "precision": "mxfp6_e2m3",
+        "fallback": "float16",
+        "noise_ratio_tau": 0.9,
+        "reconstruction_tau": DEFAULT_RECONSTRUCTION_TAU,
+        "worst_block_tau": policy.worst_block_tau,
+        "outlier_veto_ratio": DEFAULT_OUTLIER_VETO_RATIO,
+        "npi_key": "FP16NodeInstanceNames",
+        "npi_key_is_proven": True,
+    }
+    assert payload["numerics"] == {"lut_digest": lut_digest(), "quantization_scope": "weight_only"}
+    assert payload["summary"] == {
+        "candidates": 2,
+        "demoted": 1,
+        "demoted_nodes": 1,
+        "reasons": {"incompressible": 1, "reconstructs": 1},
+    }
+    assert [tensor["fqn"] for tensor in payload["tensors"]] == ["a.weight", "b.weight"]
+    assert payload["tensors"][0] == {
+        "fqn": "a.weight",
+        "node": "node_a",
+        "keep_in_fallback": True,
+        "reason": "incompressible",
+        "relative_error": 0.028,
+        "noise_ratio": 0.99,
+        "worst_block_error": 0.04,
+        "collapsed_fraction": 0.0,
+        "outlier_ratio": 44.0,
+        "sensitivity": 0.02,
+        "hessian": "full",
+    }
+
+
+def test_manifest_pins_the_numerics_the_verdicts_were_reached_under(tmp_path):
+    """``lut_digest`` is recorded so two runs under different quantizer tables are not
+    compared by mistake, and ``quantization_scope`` because weight-only is the assumption the
+    entire error model rests on -- it does not hold on two-sided-quantization hardware."""
+    path = write_manifest(
+        tmp_path / "manifest.json",
+        [_decision("a.weight", True)],
+        {"a.weight": "node_a"},
+        PrecisionPolicy.build("mxfp6_e2m3", Fallback.FLOAT16),
+    )
+
+    numerics = json.loads(Path(path).read_text())["numerics"]
+    assert numerics["lut_digest"] == lut_digest()
+    assert numerics["quantization_scope"] == "weight_only"
+
+
+def test_manifest_summary_agrees_with_the_npi_file_it_documents(tmp_path):
+    """The sidecar is worthless if it can disagree with the file it is documenting: two
+    tensors behind one node are two demotions but one entry, and both numbers are reported."""
+    decisions = [_decision("a.weight", True), _decision("b.weight", True), _decision("c.weight", False, "reconstructs")]
+    binding = {"a.weight": "shared", "b.weight": "shared", "c.weight": "node_c"}
+    policy = PrecisionPolicy.build("mxfp6_e2m3", Fallback.FLOAT16)
+
+    npi_path = write_npi(tmp_path / "npi.yaml", decisions, binding, policy)
+    manifest_path = write_manifest(tmp_path / "manifest.json", decisions, binding, policy)
+
+    summary = json.loads(Path(manifest_path).read_text())["summary"]
+    assert summary["demoted"] == 2
+    assert summary["demoted_nodes"] == 1
+    assert len(yaml.safe_load(Path(npi_path).read_text())["FP16NodeInstanceNames"]) == summary["demoted_nodes"]
+
+
+def test_manifest_reports_an_unmeasurable_tensor_as_null_evidence_not_as_zero_error(tmp_path):
+    """An all-zero weight is demoted with no statistics at all. Serializing those as ``0.0``
+    would read as "reconstructs perfectly" to anyone reading the manifest, which is the
+    opposite of what happened."""
+    decisions = [
+        Decision(fqn="dead.weight", keep_in_fallback=True, reason="unmeasurable"),
+    ]
+    path = write_manifest(
+        tmp_path / "manifest.json",
+        decisions,
+        {"dead.weight": "node_a"},
+        PrecisionPolicy.build("mxfp6_e2m3", Fallback.FLOAT16),
+    )
+
+    tensor = json.loads(Path(path).read_text())["tensors"][0]
+    assert tensor["reason"] == "unmeasurable"
+    assert tensor["relative_error"] is None
+    assert tensor["noise_ratio"] is None

@@ -20,6 +20,7 @@ from unittest.mock import patch
 import onnx
 import pytest
 import torch
+import yaml
 from onnx import TensorProto, helper
 from transformers import GPT2Config, GPT2LMHeadModel, LlamaConfig, LlamaForCausalLM
 
@@ -620,3 +621,232 @@ class TestMdpCompileIntegration:
         assert compiler_cfg.get("mdp_strategy") == "onnx", (
             f"Expected mdp_strategy='onnx' in qconfig compiler_config, got {compiler_cfg.get('mdp_strategy')}"
         )
+
+
+SIMULATE_NUMERICS = {"precision": "mxfp6_e2m3", "fallback": "float16"}
+
+
+def _armed(simulate_numerics=None):
+    """A model with ``simulate_numerics`` armed via ``qaic_config``, as ``from_pretrained`` does."""
+    model, _ = make_tiny_llama()
+    return QEFFAutoModelForCausalLM(
+        model, qaic_config={"simulate_numerics": dict(simulate_numerics or SIMULATE_NUMERICS)}
+    )
+
+
+@pytest.mark.cpu_only
+class TestSimulateNumericsArming:
+    """``qaic_config['simulate_numerics']`` is parsed in ``__init__``, not at compile.
+
+    The reason it is parsed that early: the alternative is that a user types
+    ``noise_ratio_tao``, waits for an export, and then either gets an error about a call they
+    made minutes ago or -- worse -- a complete exclusion list computed against a threshold
+    they thought they had changed. Every test here is about that failure being impossible.
+    """
+
+    def test_no_qaic_config_leaves_the_hook_disarmed(self):
+        """This runs on the construction path of every model, so absence must cost nothing."""
+        model, _ = make_tiny_llama()
+        assert QEFFAutoModelForCausalLM(model)._simulate_numerics_config is None
+
+    def test_an_unrelated_qaic_config_leaves_the_hook_disarmed(self):
+        model, _ = make_tiny_llama()
+        qeff = QEFFAutoModelForCausalLM(model, qaic_config={"num_replicate_kv_heads": 1})
+        assert qeff._simulate_numerics_config is None
+
+    def test_arming_resolves_the_precision_and_fallback_at_construction(self):
+        qeff = _armed()
+        assert qeff._simulate_numerics_config is not None
+        assert qeff._simulate_numerics_config.policy.precision_label == "mxfp6_e2m3"
+        assert qeff._simulate_numerics_config.policy.npi_key == "FP16NodeInstanceNames"
+
+    def test_a_misspelled_threshold_key_fails_at_construction_not_at_compile(self):
+        """The case that motivates eager parsing: a dropped threshold would otherwise produce a
+        confident exclusion list computed against the default the user meant to override."""
+        with pytest.raises(ValueError, match="Unknown simulate_numerics key"):
+            _armed({"precision": "mxfp6_e2m3", "fallback": "float16", "noise_ratio_tao": 0.9})
+
+    def test_an_unknown_precision_name_fails_at_construction(self):
+        with pytest.raises(KeyError, match="Unknown precision"):
+            _armed({"precision": "mxfp6", "fallback": "float16"})
+
+    def test_an_unknown_fallback_name_fails_at_construction(self):
+        with pytest.raises(ValueError, match="Unknown fallback"):
+            _armed({"precision": "mxfp6_e2m3", "fallback": "float8"})
+
+    def test_a_missing_fallback_fails_at_construction(self):
+        with pytest.raises(ValueError, match="requires 'fallback'"):
+            _armed({"precision": "mxfp6_e2m3"})
+
+    def test_the_base_class_scores_weight_only_by_default(self):
+        """``None`` here is what makes the harness usable the moment a bad run is observed: the
+        reconstruction gate needs no activations, so no subclass is required to supply inputs."""
+        model, _ = make_tiny_llama()
+        assert QEFFAutoModelForCausalLM(model)._simulate_numerics_batches() is None
+
+
+@pytest.mark.cpu_only
+class TestSimulateNumericsOffloadDeferral:
+    """Scoring reads weight *values* against the exported graph, so the offload has to wait.
+
+    The rule lives in ``_offload_model_weights`` rather than at each call site so that every
+    export path -- ``export()``, ``compile()``, layerwise -- is covered once. What must not
+    happen is the offload being skipped altogether: the caller asked for the memory back, and
+    ``_resolve_simulate_numerics_npi`` owes it to them once scoring is done.
+    """
+
+    def test_offload_is_deferred_while_armed(self):
+        qeff = _armed()
+        assert qeff._offload_model_weights(offload_pt_weights=True) is False
+        assert qeff._is_weights_offloaded is False
+        assert not any(p.is_meta for p in qeff.model.parameters())
+
+    def test_offload_proceeds_once_the_hook_is_disarmed(self):
+        """The deferral is a delay, not a veto -- disarming has to restore the normal path,
+        because that is how ``_resolve_simulate_numerics_npi`` pays back the offload it owes."""
+        qeff = _armed()
+        qeff._offload_model_weights(offload_pt_weights=True)
+        qeff._simulate_numerics_config = None
+
+        assert qeff._offload_model_weights(offload_pt_weights=True) is True
+        assert all(p.is_meta for p in qeff.model.parameters())
+
+    def test_an_unarmed_model_is_unaffected_by_the_deferral_rule(self):
+        model, _ = make_tiny_llama()
+        qeff = QEFFAutoModelForCausalLM(model)
+        assert qeff._offload_model_weights(offload_pt_weights=True) is True
+
+    def test_a_caller_who_did_not_ask_for_an_offload_still_does_not_get_one(self):
+        """The deferral branch is guarded on the caller's request, so an armed model must not
+        start offloading weights nobody asked it to release."""
+        qeff = _armed()
+        assert qeff._offload_model_weights(offload_pt_weights=False) is False
+        assert not any(p.is_meta for p in qeff.model.parameters())
+
+
+@pytest.mark.cpu_only
+class TestSimulateNumericsResolution:
+    """``_resolve_simulate_numerics_npi`` refuses the two cases where guessing would hide a
+    real conflict, and is inert otherwise.
+
+    These need no ONNX file: both guards are checked before the graph is opened, which is the
+    point -- an argument conflict should not cost an export first.
+    """
+
+    def test_resolution_is_a_noop_when_the_hook_was_never_armed(self):
+        model, _ = make_tiny_llama()
+        qeff = QEFFAutoModelForCausalLM(model)
+        options = {"node_precision_info": "hand_written.yaml"}
+
+        qeff._resolve_simulate_numerics_npi("no_such.onnx", options, True)
+
+        assert options == {"node_precision_info": "hand_written.yaml"}
+
+    def test_an_explicit_node_precision_info_alongside_simulate_numerics_raises(self):
+        """Silently preferring either one would be wrong: overwriting the user's own file
+        discards a hand-tuned list, and honouring it makes the whole scoring run a no-op that
+        still charges for an export."""
+        qeff = _armed()
+        with pytest.raises(ValueError, match="Pass only one"):
+            qeff._resolve_simulate_numerics_npi("no_such.onnx", {"node_precision_info": "mine.yaml"}, True)
+
+    def test_offloaded_weights_raise_before_any_scoring_is_attempted(self):
+        """Reached when a caller offloads through a path that bypasses the deferral, e.g. a
+        second ``compile()`` on a model whose weights are already gone. Reported against the
+        offload flag rather than as a meta-tensor traceback from inside a norm."""
+        qeff = _armed()
+        config = qeff._simulate_numerics_config
+        qeff._simulate_numerics_config = None
+        qeff._offload_model_weights(offload_pt_weights=True)
+        qeff._simulate_numerics_config = config
+
+        with pytest.raises(ValueError, match="on the meta device"):
+            qeff._resolve_simulate_numerics_npi("no_such.onnx", {}, True)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.onnx
+@pytest.mark.slow
+class TestSimulateNumericsThroughExport:
+    """The seam end to end: arm, export with weights surviving, score, offload.
+
+    This is the ordering the whole feature rests on and the only test that exercises it as a
+    sequence. A randomly-initialised model is gaussian by construction, so every matmul weight
+    is indistinguishable from noise for its shape and the correct verdict is to demote all of
+    them -- the discrimination between compressible and incompressible tensors is pinned on
+    controlled weights in ``tests/unit_test/quantization/test_sensitivity_math.py``. What is
+    under test here is that the sequence holds and that the emitted YAML names real nodes from
+    the graph this model actually exported.
+    """
+
+    def _export_armed(self, tmp_export_dir):
+        qeff = _armed()
+        onnx_path = qeff.export(export_dir=tmp_export_dir)
+        return qeff, Path(onnx_path)
+
+    def test_export_leaves_weights_live_for_scoring(self, tmp_export_dir):
+        """``export()`` defaults to ``offload_pt_weights=True``, and the graph it produces is
+        what binding needs -- so the deferral has to survive the export it wraps."""
+        qeff, onnx_path = self._export_armed(tmp_export_dir)
+        assert onnx_path.is_file()
+        assert qeff._is_weights_offloaded is False
+        assert not any(p.is_meta for p in qeff.model.parameters())
+
+    def test_resolution_sets_node_precision_info_to_a_file_naming_graph_nodes(self, tmp_export_dir):
+        """The generated path is placed in ``compiler_options`` so it reaches the compiler
+        through the same generic option loop a hand-written file would, and lands in
+        ``compile_hash_params`` -- two precisions must not share a QPC directory."""
+        qeff, onnx_path = self._export_armed(tmp_export_dir)
+        options = {}
+
+        qeff._resolve_simulate_numerics_npi(onnx_path, options, False)
+
+        npi_path = Path(options["node_precision_info"])
+        assert npi_path.is_file()
+        names = yaml.safe_load(npi_path.read_text())["FP16NodeInstanceNames"]
+        graph = onnx.load(str(onnx_path), load_external_data=False)
+        valid_outputs = {output for node in graph.graph.node for output in node.output}
+        assert names, "a randomly initialised model is noise, so every matmul weight should demote"
+        assert set(names) <= valid_outputs
+
+    def test_resolution_writes_the_manifest_beside_the_yaml(self, tmp_export_dir):
+        """The YAML is a bare list of node names and cannot be argued with on its own, so the
+        evidence sidecar has to be produced by the same call rather than opted into."""
+        qeff, onnx_path = self._export_armed(tmp_export_dir)
+        qeff._resolve_simulate_numerics_npi(onnx_path, {}, False)
+
+        manifests = list(onnx_path.parent.glob("*_simulate_numerics_manifest.json"))
+        assert len(manifests) == 1
+        payload = json.loads(manifests[0].read_text())
+        assert payload["summary"]["candidates"] > 0
+        assert payload["numerics"]["quantization_scope"] == "weight_only"
+        assert all(tensor["node"] is not None for tensor in payload["tensors"])
+
+    def test_resolution_disarms_so_a_later_compile_rescores_rather_than_reusing_the_list(self, tmp_export_dir):
+        """A second ``compile()`` in the same process exports its own graph -- decode vs.
+        disaggregated prefill produce different node names -- so carrying the config forward
+        would apply one graph's node names to another's."""
+        qeff, onnx_path = self._export_armed(tmp_export_dir)
+        qeff._resolve_simulate_numerics_npi(onnx_path, {}, False)
+        assert qeff._simulate_numerics_config is None
+
+    def test_the_deferred_offload_is_performed_after_scoring(self, tmp_export_dir):
+        """The caller asked ``export``/``compile`` for the memory back and the deferral only
+        postponed it; once scoring is done the weights have served their purpose."""
+        qeff, onnx_path = self._export_armed(tmp_export_dir)
+
+        qeff._resolve_simulate_numerics_npi(onnx_path, {}, True)
+
+        assert qeff._is_weights_offloaded is True
+        assert all(p.is_meta for p in qeff.model.parameters())
+
+    def test_no_offload_happens_when_the_caller_never_asked_for_one(self, tmp_export_dir):
+        """The mirror of the test above, and the reason ``_compile`` remembers the caller's
+        request rather than assuming it: ``offload_pt_weights=False`` must survive the
+        round trip through the deferral unchanged."""
+        qeff, onnx_path = self._export_armed(tmp_export_dir)
+
+        qeff._resolve_simulate_numerics_npi(onnx_path, {}, False)
+
+        assert qeff._is_weights_offloaded is False
+        assert not any(p.is_meta for p in qeff.model.parameters())
