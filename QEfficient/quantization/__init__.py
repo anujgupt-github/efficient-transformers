@@ -40,6 +40,17 @@ from QEfficient.quantization.candidates import (  # noqa: F401
     enumerate_candidates,
     resolve_contract_dim,
 )
+from QEfficient.quantization.exclusion import (  # noqa: F401
+    DEFAULT_BYTE_BUDGET,
+    DEFAULT_MIN_NOISE_RATIO,
+    ExclusionList,
+    ExclusionListBuilder,
+    TensorScore,
+    iter_safetensors,
+    resolve_weight_sources,
+    scan_checkpoint,
+    shard_map,
+)
 from QEfficient.quantization.formats import (  # noqa: F401
     FORMATS,
     MXFormat,
@@ -100,7 +111,9 @@ from QEfficient.quantization.simulate import (  # noqa: F401
 )
 
 __all__ = [
+    "DEFAULT_BYTE_BUDGET",
     "DEFAULT_CALIBRATION_SEQ_LEN",
+    "DEFAULT_MIN_NOISE_RATIO",
     "DEFAULT_NOISE_RATIO_TAU",
     "DEFAULT_RECONSTRUCTION_TAU",
     "DEFAULT_WORST_BLOCK_TAU",
@@ -111,6 +124,8 @@ __all__ = [
     "BlockDiagonalHessian",
     "Decision",
     "DiagonalHessian",
+    "ExclusionList",
+    "ExclusionListBuilder",
     "FP8Granularity",
     "FP8Spec",
     "Fallback",
@@ -127,6 +142,7 @@ __all__ = [
     "PrecisionPolicy",
     "ReconstructionReport",
     "SimulateNumericsConfig",
+    "TensorScore",
     "WeightCandidate",
     "bind",
     "calibrate",
@@ -135,6 +151,7 @@ __all__ = [
     "dequantize",
     "enumerate_candidates",
     "get_format",
+    "iter_safetensors",
     "live_fqns",
     "lut_digest",
     "make_accumulator",
@@ -146,9 +163,12 @@ __all__ = [
     "reconstruction_report",
     "resolve_contract_dim",
     "resolve_precision",
+    "resolve_weight_sources",
+    "scan_checkpoint",
     "score_candidate",
     "select_mode",
     "sensitivity",
+    "shard_map",
     "shared_exponent",
     "simulate",
     "write_manifest",

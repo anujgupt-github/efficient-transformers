@@ -89,7 +89,7 @@ measures; it does not encode a name-based prior.
 
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Tuple, Union
+from typing import Iterator, List, Tuple, Union
 
 import torch
 
@@ -135,6 +135,19 @@ _STAT_BLOCK_SIZE = 32
 # number is reproducible.
 _MAX_BLOCKS_FOR_QUANTILE = 1_000_000
 _SUBSAMPLE_SEED = 0
+
+# Elements scored per pass over a large tensor. A pass materializes the slice as float32 plus its
+# reconstruction, delta, and two padded reshapes -- roughly five copies -- so 16M elements is a
+# ~320 MB working set regardless of how large the tensor is. Checkpoint-scale weights need this:
+# Kimi-K2.5's lm_head is 163840x7168 (1.17e9 elements), which scores in ~23 GB unchunked.
+#
+# Chunking is along the *first* axis and never splits a row, and MX blocks run along the last
+# axis, so no block can straddle a chunk boundary. Every statistic below is therefore an exact
+# accumulation: counts and maxima combine trivially, the per-block error set concatenates in
+# order, and the squared norms are summed in float64 so the chunk size cannot perturb
+# ``relative_error`` -- float32 chunk norms drift 4e-6 across ~2000 chunks, which would make a
+# tensor's reported error depend on whether it crossed the chunking threshold.
+_SCORING_CHUNK_ELEMENTS = 16 * 1024 * 1024
 
 QuantSpec = Union[MXFormat, FP8Spec]
 
@@ -250,28 +263,84 @@ def _block_relative_errors(weight: torch.Tensor, reconstructed: torch.Tensor) ->
     return torch.where(denominator > 0, numerator / denominator.clamp_min(1e-30), torch.zeros_like(numerator))
 
 
-def reconstruction_report(weight: torch.Tensor, spec: QuantSpec) -> ReconstructionReport:
+def _row_spans(weight: torch.Tensor, chunk_elements: int) -> Iterator[Tuple[int, int]]:
+    """Half-open ``[start, end)`` spans of ``weight``'s first axis, each under ``chunk_elements``.
+
+    Rows are never split, so a span always covers whole blocks of the last axis. A single row
+    wider than ``chunk_elements`` yields one row per span rather than raising -- one row is the
+    smallest unit that keeps blocks intact.
+    """
+    num_rows = weight.shape[0]
+    row_elements = max(1, weight.numel() // max(num_rows, 1))
+    rows_per_chunk = max(1, chunk_elements // row_elements)
+    for start in range(0, num_rows, rows_per_chunk):
+        yield start, min(num_rows, start + rows_per_chunk)
+
+
+def _may_chunk(weight: torch.Tensor, spec: QuantSpec, chunk_elements: int) -> bool:
+    """Whether ``weight`` can be scored a slice at a time without changing the result.
+
+    Only for MX formats. An MX scale's support is one block along the last axis, so slicing the
+    first axis cannot change which elements share an exponent. FP8 is excluded because its scale
+    support is not confined to a row: ``FP8Granularity.TENSOR`` scales from a global amax, and
+    ``BLOCK2D`` tiles across the first axis, so a slice would be scaled from fewer elements than
+    the whole tensor and report a different -- generally smaller -- error.
+    """
+    return isinstance(spec, MXFormat) and weight.ndim >= 2 and weight.numel() > chunk_elements
+
+
+def reconstruction_report(
+    weight: torch.Tensor,
+    spec: QuantSpec,
+    chunk_elements: int = _SCORING_CHUNK_ELEMENTS,
+) -> ReconstructionReport:
     """Compress ``weight`` to ``spec``, decompress, and measure how well the original returns.
 
     The primary decision input: it needs no activations, so it is available the moment a model
-    loads. Computed in float32 regardless of the tensor's storage dtype.
+    loads, or -- for an offline checkpoint scan -- the moment a tensor is read off disk. Computed
+    in float32 regardless of the tensor's storage dtype.
+
+    Only reconstructed *values* are compared against the original values. Block scales, the packed
+    byte layout, and the zero padding of a trailing partial block never enter the comparison.
+
+    An MX tensor larger than ``chunk_elements`` is scored a slice of rows at a time so peak memory
+    stays bounded; see :data:`_SCORING_CHUNK_ELEMENTS` for why that does not change the answer.
 
     Raises:
         ValueError: if ``weight`` is all zeros. Every relative statistic is then 0/0, and
             reporting 0.0 would read as "reconstructs perfectly, safe to convert" on no evidence.
     """
-    original = weight.to(torch.float32)
-    norm = original.norm()
-    if not norm > 0:
+    spans = _row_spans(weight, chunk_elements) if _may_chunk(weight, spec, chunk_elements) else [None]
+
+    squared_error = 0.0
+    squared_norm = 0.0
+    max_abs_error = 0.0
+    non_zero_count = 0
+    collapsed_count = 0
+    block_error_parts: List[torch.Tensor] = []
+
+    for span in spans:
+        original = (weight if span is None else weight[span[0] : span[1]]).to(torch.float32)
+        rebuilt = dequantize(original, spec).to(torch.float32)
+        delta = rebuilt - original
+
+        squared_error += float(torch.linalg.vector_norm(delta, dtype=torch.float64)) ** 2
+        squared_norm += float(torch.linalg.vector_norm(original, dtype=torch.float64)) ** 2
+        max_abs_error = max(max_abs_error, float(delta.abs().max()))
+        non_zero = original != 0
+        non_zero_count += int(non_zero.sum())
+        collapsed_count += int((non_zero & (rebuilt == 0)).sum())
+        block_error_parts.append(_block_relative_errors(original, rebuilt))
+
+    if not squared_norm > 0:
         raise ValueError(
             "weight is all zeros; relative reconstruction error is undefined. Report this tensor "
             "as unmeasurable rather than as perfectly reconstructed."
         )
 
-    rebuilt = dequantize(original, spec).to(torch.float32)
-    delta = rebuilt - original
-
-    block_errors = _block_relative_errors(original, rebuilt)
+    # Concatenation preserves order: spans are contiguous and each part is row-major, so this is
+    # the same block sequence a single-pass score produces.
+    block_errors = block_error_parts[0] if len(block_error_parts) == 1 else torch.cat(block_error_parts)
     if block_errors.numel() > _MAX_BLOCKS_FOR_QUANTILE:
         generator = torch.Generator().manual_seed(_SUBSAMPLE_SEED)
         indices = torch.randperm(block_errors.numel(), generator=generator)[:_MAX_BLOCKS_FOR_QUANTILE]
@@ -279,10 +348,8 @@ def reconstruction_report(weight: torch.Tensor, spec: QuantSpec) -> Reconstructi
     else:
         quantile_source = block_errors
 
-    non_zero = original != 0
-    collapsed = non_zero & (rebuilt == 0)
-    relative_error = float(delta.norm() / norm)
-    noise_floor = _noise_relative_error(tuple(original.shape), spec)
+    relative_error = (squared_error / squared_norm) ** 0.5
+    noise_floor = _noise_relative_error(tuple(weight.shape), spec)
     return ReconstructionReport(
         relative_error=relative_error,
         # A format with no error at all on noise (a lossless round trip) leaves the ratio
@@ -290,7 +357,7 @@ def reconstruction_report(weight: torch.Tensor, spec: QuantSpec) -> Reconstructi
         noise_ratio=relative_error / noise_floor if noise_floor > 0 else 1.0,
         worst_block_error=float(block_errors.max()),
         p999_block_error=float(quantile_source.quantile(0.999)),
-        collapsed_fraction=float(collapsed.sum() / non_zero.sum().clamp_min(1)),
-        max_abs_error=float(delta.abs().max()),
-        num_elements=int(original.numel()),
+        collapsed_fraction=collapsed_count / max(non_zero_count, 1),
+        max_abs_error=max_abs_error,
+        num_elements=int(weight.numel()),
     )
